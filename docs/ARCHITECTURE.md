@@ -122,6 +122,22 @@ on Auth + KV + fetch. Two pieces touch the build:
   is the only primitive that starts processes; enabling it is visible to the build
   (`defineServer({ shell })`), so the capability check can reject serverless targets.
 
+### Application primitives (0.5)
+
+The 0.5 primitives also need no adapter code. Email and Channels deliver through two
+internal queues (`__plinth_email`, `__plinth_channels`), so provider outages are
+retried by whatever queue the adapter has, and use `fetch` for every provider (SES is
+signed with the shared SigV4 helper). Forms, Comments, Sync and the inbox are tables
+in the database; Device is KV. Sync assigns versions with a single
+`INSERT ... SELECT MAX(version) + 1 ... ON CONFLICT ... RETURNING` statement, which is
+atomic on SQLite, D1 and libSQL. Live updates are optional: when the adapter has
+Realtime, Comments, Sync and the inbox publish small "changed" messages to hashed
+room names and the clients pull; without it the clients poll.
+
+The browser libraries (`plinthjs/i18n`, `plinthjs/ui/client`, `plinthjs/device/client`,
+`plinthjs/sync/client`, `plinthjs/comments/client`) import nothing from the server
+runtime and are tested in headless Chrome.
+
 ## Conformance
 
 `test/conformance.ts` is the contract. It runs against the Node drivers (in memory

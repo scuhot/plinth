@@ -32,6 +32,13 @@ import {
   choices,
   ui,
   forge,
+  email as mailer,
+  channel,
+  inbox,
+  form,
+  sync,
+  syncRoom,
+  i18n,
   type User,
   type UiNode,
 } from "plinthjs";
@@ -116,6 +123,10 @@ export default defineServer({
       if (!limit.ok) return tooManyRequests(limit);
       const { email, password } = (await request.json()) as { email: string; password: string };
       const session = await auth.signUp({ email, password });
+      // Welcome mail in the visitor's language (lands in the dev outbox without a provider).
+      const t = i18n.from(request);
+      await mailer.send({ to: session.user.email, subject: t("welcome.subject"), text: t("welcome.body", { app: getEnv("APP_NAME") ?? "Plinth" }) });
+      await channel("inbox").send({ to: session.user.id, title: t("welcome.subject"), text: t("inbox.first") });
       return Response.json(
         { user: session.user, token: session.token },
         { headers: { "set-cookie": await sessionCookie(session, request) } },
@@ -267,6 +278,27 @@ export default defineServer({
       return { accounts: await forge.accounts(user.id), signIn: forge.signInUrl("github", "/") };
     },
 
+    // --- Inbox, forms, sync ---------------------------------------------------
+    "GET /api/inbox": async (request) => {
+      const user = await auth.requireUser(request);
+      return { items: await inbox(user.id).list(), unread: await inbox(user.id).unreadCount() };
+    },
+    "POST /api/inbox/read": async (request) => {
+      const user = await auth.requireUser(request);
+      return { marked: await inbox(user.id).markRead() };
+    },
+    "GET /api/feedback": async (request) => {
+      await auth.requireUser(request);
+      return form("feedback").list();
+    },
+    // Server code can write into a synced collection; clients receive it on their next sync.
+    "POST /api/todos/from-note/:id": async (request, { params }) => {
+      const user = await auth.requireUser(request);
+      const note = await ownNote(user, Number(params.id));
+      return sync("todos").scope(user.id).put(`note-${note.id}`, { title: note.title, done: false });
+    },
+    "GET /api/hello": (request) => ({ text: i18n.from(request)("hello", { count: 3 }), locale: i18n.locale(request) }),
+
     // --- AI gateway for other agents (OpenAI-compatible) ------------------
     "POST /v1/chat/completions": async (request) => {
       await auth.requireUser(request);
@@ -334,9 +366,15 @@ export default defineServer({
 
   realtime: {
     // Each user has a private room "user-<id>"; only that signed-in user may join it.
+    // Comment rooms carry only "something changed" pings, so any visitor may listen;
+    // inbox and sync rooms require the signed-in owner.
     async authorize(request, room) {
+      if (room.startsWith("comments-")) return {};
       const user = await auth.getUser(request);
-      return user && room === `user-${user.id}` ? { userId: user.id } : null;
+      if (!user) return null;
+      if (room === `user-${user.id}` || room === `inbox-${user.id}`) return { userId: user.id };
+      if (room.startsWith("sync-") && room === (await syncRoomFor(user.id))) return { userId: user.id };
+      return null;
     },
     // Clients only listen; ignore anything they send.
     onMessage: () => {},
@@ -379,6 +417,55 @@ export default defineServer({
   // GITHUB_CLIENT_SECRET and PLINTH_SECRET are set.
   forge: { providers: { github: {} } },
 
+  email: {
+    from: "Plinth Agent <agent@example.com>",
+  },
+
+  // Named destinations. "inbox" (in-app) is always available; set OPS_WEBHOOK_URL to
+  // get feedback posted to Slack.
+  channels: {
+    ops: { kind: "slack" },
+  },
+
+  forms: {
+    feedback: {
+      fields: {
+        email: { type: "email" },
+        rating: { type: "select", options: ["1", "2", "3", "4", "5"], required: true },
+        message: { type: "textarea", required: true, max: 2000 },
+      },
+      onSubmit: async (s) => {
+        if (getEnv("OPS_WEBHOOK_URL")) await channel("ops").send({ title: "New feedback", text: String(s.data.message), fields: { rating: String(s.data.rating) } });
+      },
+    },
+  },
+
+  comments: {},
+
+  sync: {
+    collections: {
+      todos: { scope: async (request) => (await auth.getUser(request))?.id ?? null, conflict: "merge" },
+    },
+  },
+
+  device: true,
+
+  i18n: {
+    defaultLocale: "en",
+    messages: {
+      en: {
+        hello: "{count, plural, one {You have # note} other {You have # notes}}",
+        welcome: { subject: "Welcome to the agent notebook", body: "Thanks for signing up to {app}." },
+        inbox: { first: "Your first note is one click away." },
+      },
+      fr: {
+        hello: "{count, plural, one {Vous avez # note} other {Vous avez # notes}}",
+        welcome: { subject: "Bienvenue dans le carnet d'agent", body: "Merci de vous \u00eatre inscrit sur {app}." },
+        inbox: { first: "Votre premi\u00e8re note est \u00e0 un clic." },
+      },
+    },
+  },
+
   mcp: {
     name: "plinth-agent-notebook",
     version: "0.1.0",
@@ -419,6 +506,10 @@ export default defineServer({
     },
   },
 });
+
+function syncRoomFor(userId: string): Promise<string> {
+  return syncRoom("todos", userId);
+}
 
 /** MCP calls act as the user named by MCP_OWNER_EMAIL (single-owner agent setup). */
 async function mcpOwner(): Promise<{ id: string }> {

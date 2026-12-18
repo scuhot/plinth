@@ -15,6 +15,13 @@ import { compressResponse, type CompressConfig } from "../primitives/compress.js
 import { handleUiAction, UiValidationError, type UiConfig } from "../primitives/ui.js";
 import { handleForgeRoute, setForgeConfig, ForgeError, type ForgeConfig } from "../primitives/forge.js";
 import { setHostShellConfig, type HostShellConfig } from "../primitives/shell.js";
+import { EMAIL_QUEUE, deliverQueuedEmail, setEmailConfig, EmailError, type EmailConfig } from "../primitives/email.js";
+import { CHANNEL_QUEUE, deliverChannelMessage, setChannelsConfig, ChannelError, type ChannelConfig } from "../primitives/channels.js";
+import { handleFormRoute, setFormsConfig, type FormsConfig } from "../primitives/forms.js";
+import { handleCommentsRoute, setCommentsConfig, CommentsError, type CommentsConfig } from "../primitives/comments.js";
+import { handleSyncRoute, setSyncConfig, SyncError, type SyncConfig } from "../primitives/sync.js";
+import { handleDeviceRoute, setDeviceConfig, type DeviceConfig } from "../primitives/device.js";
+import { handleI18nRoute, setI18nConfig, type ServerI18nConfig } from "../primitives/i18n.js";
 
 export class HttpError extends Error {
   constructor(
@@ -66,6 +73,20 @@ export interface ServerDefinition {
   forge?: ForgeConfig;
   /** Enables shell.host(): real processes on Node and Bun, limited to these commands. */
   shell?: HostShellConfig;
+  /** Transactional email provider, sender and templates. */
+  email?: EmailConfig;
+  /** Named message destinations (Slack, Discord, Telegram, Teams, webhook, email, inbox). */
+  channels?: Record<string, ChannelConfig>;
+  /** Visitor forms, posted to /__plinth/forms/:name. */
+  forms?: FormsConfig;
+  /** Page comments at /__plinth/comments. */
+  comments?: CommentsConfig;
+  /** Offline-first collections at /__plinth/sync/:collection. */
+  sync?: SyncConfig;
+  /** Per-browser state at /__plinth/device. */
+  device?: DeviceConfig | boolean;
+  /** Translations; bundles served at /__plinth/i18n/:locale. */
+  i18n?: ServerI18nConfig;
 }
 
 interface CompiledRoute {
@@ -147,6 +168,13 @@ function errorResponse(err: unknown): Response {
   if (err instanceof ForgeError) {
     return Response.json({ error: "forge_error", message: err.message }, { status: err.status });
   }
+  if (err instanceof EmailError || err instanceof ChannelError) {
+    log.error("delivery error", { error: err.message });
+    return Response.json({ error: "delivery_error", message: err.message }, { status: 500 });
+  }
+  if (err instanceof CommentsError || err instanceof SyncError) {
+    return Response.json({ error: err.message }, { status: err.status });
+  }
   if (err instanceof EnvError) {
     log.error("configuration error", { error: err.message });
     return Response.json({ error: "server_misconfigured" }, { status: 500 });
@@ -198,6 +226,14 @@ export function defineServer(definition: ServerDefinition): ServerApp {
     handler: (body: { id: string; token?: string }) => runWorkflowInstance(workflows, body),
     maxRetries: 10,
   });
+  queues.set(EMAIL_QUEUE, {
+    handler: (body: { id: string }, ctx) => deliverQueuedEmail(body, ctx.attempt, 8),
+    maxRetries: 8,
+  });
+  queues.set(CHANNEL_QUEUE, {
+    handler: (body: { channel: string; message: any }, ctx) => deliverChannelMessage(body, ctx.attempt, 8),
+    maxRetries: 8,
+  });
   const daemonDefs = new Map<string, DaemonDefinition>(Object.entries(definition.daemons ?? {}));
   for (const [name, d] of daemonDefs) {
     if (!(d.every >= 1)) throw new Error(`[plinth] Daemon "${name}": every must be at least 1 second`);
@@ -219,6 +255,13 @@ export function defineServer(definition: ServerDefinition): ServerApp {
     setAiConfig(definition.ai);
     setForgeConfig(definition.forge);
     setHostShellConfig(definition.shell);
+    setEmailConfig(definition.email);
+    setChannelsConfig(definition.channels);
+    setFormsConfig(definition.forms);
+    setCommentsConfig(definition.comments);
+    setSyncConfig(definition.sync);
+    setDeviceConfig(definition.device);
+    setI18nConfig(definition.i18n);
     if (!envValidated && definition.env) {
       definition.env.$validate();
       envValidated = true;
@@ -253,6 +296,15 @@ async function handle(request: Request, platform: Platform): Promise<Response | 
         await ensureMigrated();
         const r = await handleForgeRoute(request);
         if (r) return r;
+      }
+      if (url.pathname.startsWith("/__plinth/") || definition.comments?.path || definition.sync?.path || definition.i18n?.path) {
+        const builtIn =
+          (definition.forms && (await ensureMigrated(), await handleFormRoute(request))) ||
+          (definition.comments && (await ensureMigrated(), await handleCommentsRoute(request))) ||
+          (definition.sync && (await ensureMigrated(), await handleSyncRoute(request))) ||
+          (definition.device && (await ensureMigrated(), await handleDeviceRoute(request))) ||
+          (definition.i18n && handleI18nRoute(request));
+        if (builtIn) return builtIn;
       }
       let pathMatched = false;
       for (const route of routes) {

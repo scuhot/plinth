@@ -1,6 +1,6 @@
 {
   "name": "plinthjs",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Portable server primitives for Vite apps: one API for database, KV, blob, queues, cron, durable workflows, daemons, realtime rooms, auth, AI gateway, MCP and webhooks, deployable to Node or Cloudflare without code changes.",
   "license": "MIT",
   "author": "scuhot",
@@ -69,6 +69,22 @@
     "./ui/client": {
       "types": "./dist/ui-client.d.ts",
       "default": "./dist/ui-client.js"
+    },
+    "./i18n": {
+      "types": "./dist/i18n.d.ts",
+      "default": "./dist/i18n.js"
+    },
+    "./device/client": {
+      "types": "./dist/device-client.d.ts",
+      "default": "./dist/device-client.js"
+    },
+    "./sync/client": {
+      "types": "./dist/sync-client.d.ts",
+      "default": "./dist/sync-client.js"
+    },
+    "./comments/client": {
+      "types": "./dist/comments-client.d.ts",
+      "default": "./dist/comments-client.js"
     }
   },
   "scripts": {

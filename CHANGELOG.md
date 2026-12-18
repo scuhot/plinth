@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.5.0
+
+- **Email**: `email.send` (queued, retried) and `email.sendNow` through Resend,
+  Postmark, SendGrid, Mailgun or Amazon SES over HTTP, with templates, a derived text
+  part, delivery records, and a local outbox when no provider is configured.
+- **Channels**: named destinations (Slack, Discord, Telegram, Microsoft Teams, signed
+  webhooks, email) delivered through the queue, plus an in-app `inbox` per recipient
+  with read state and live updates over Realtime.
+- **Forms**: `/__plinth/forms/:name` for HTML and JSON posts with validation, a
+  honeypot, per-IP rate limits, optional Turnstile, origin checks, storage and
+  notifications.
+- **Comments**: page comments with threads, anchors, resolve and authorship rules,
+  live over Realtime, and a drop-in widget (`plinthjs/comments/client`).
+- **Sync**: offline-first collections with per-scope versions and conflict rules
+  (`server-wins`, `client-wins`, `merge`, custom), and a browser store
+  (`plinthjs/sync/client`).
+- **Device**: per-browser state behind an HttpOnly cookie, readable from server code,
+  with a local-first client (`plinthjs/device/client`).
+- **i18n**: ICU message subset (plural, selectordinal, select, number, date),
+  locale negotiation, `i18n.from(request)`, client bundles at `/__plinth/i18n/:locale`,
+  and `plinthjs/i18n` for the browser.
+
 ## 0.4.0
 
 - **Workspace**: persistent file trees (`workspace(id)`) on Blob + Database, with

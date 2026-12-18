@@ -6,7 +6,9 @@ cron schedules, durable workflows, daemons, realtime WebSocket rooms, typed conf
 structured logs, rate limiting, response compression, auth, an AI gateway, an MCP
 server and signed webhooks, plus the tools agents need: persistent workspaces, a
 safe shell, a code sandbox, browser automation, content extraction and search,
-structured choices, server-driven UI and Git forge sign-in. Write it once, then build the same code for
+structured choices, server-driven UI and Git forge sign-in, and the parts every app
+ends up needing: transactional email, notification channels, visitor forms, page
+comments, offline-first sync, per-browser state and translations. Write it once, then build the same code for
 **Node**, **Bun**, **Cloudflare Workers**, **Vercel** or **AWS Lambda** by changing
 one environment variable.
 
@@ -52,7 +54,7 @@ example WebSocket rooms on Vercel), the build stops and says so.
 
 ## Status
 
-`0.4.0`. Twenty-four primitives and five adapters. Every adapter passes the same
+`0.5.0`. Thirty-one primitives and five adapters. Every adapter passes the same
 conformance suite against real services (SQLite, Miniflare's D1/KV/R2, a libSQL
 server, an S3/SQS-compatible server and the QStash dev server). The rest of the roadmap is in [docs/ROADMAP.md](docs/ROADMAP.md);
 changes are in [CHANGELOG.md](CHANGELOG.md).
@@ -105,6 +107,13 @@ Then create `server/index.ts` that default-exports `defineServer(...)`.
 | Choices | `choices.parse(text)`, `choices.pick(text, options, { model })`, `choices.generate` | Built on AI gateway | Built on AI gateway |
 | UI | `ui.card/form/button/...`, `ui: { actions }`, `plinthjs/ui/client` | JSON + safe HTML | JSON + safe HTML |
 | Forge | `forge: { providers }`, `forge.client(userId, "github")` | OAuth + encrypted tokens | OAuth + encrypted tokens |
+| Email | `email.send/sendNow/outbox`, templates | Resend, Postmark, SendGrid, Mailgun, SES, or a local outbox | Same |
+| Channels | `channels: { name: { kind } }`, `channel(name).send()`, `inbox(user)` | Slack, Discord, Telegram, Teams, webhook, email, in-app inbox | Same |
+| Forms | `forms: { name: { fields, notify } }`, `form(name).list()` | Built on Database + Rate limit | Built on D1 |
+| Comments | `comments: {}`, `plinthjs/comments/client` | Built on Database (+ Realtime) | Built on D1 (+ Durable Objects) |
+| Sync | `sync: { collections }`, `plinthjs/sync/client` | Versioned documents in SQLite | Versioned documents in D1 |
+| Device | `device: true`, `device.read(request)`, `plinthjs/device/client` | Built on KV | Workers KV |
+| i18n | `i18n: { defaultLocale, messages }`, `i18n.from(request)`, `plinthjs/i18n` | ICU messages, `Intl` | ICU messages, `Intl` |
 
 The Database, KV, Blob, Queue and Env drivers (plus Realtime's transport) are
 implemented once per adapter. Everything else is written only against those
@@ -488,6 +497,179 @@ is created when there is none. Tokens are encrypted with AES-GCM using a key der
 from `PLINTH_SECRET`, refreshed when the forge issues refresh tokens, and only ever
 sent to that forge's API.
 
+### Email
+
+```ts
+defineServer({
+  email: {
+    from: "Acme <hello@acme.com>",
+    templates: { welcome: { subject: "Welcome, {{name}}", html: "<p>Hi {{name}}!</p>" } },
+  },
+});
+
+await email.send({ to: user.email, template: "welcome", data: { name: "Ada" } }); // queued, retried
+await email.sendNow({ to: "ops@acme.com", subject: "Report", text: "..." });       // right away
+```
+
+The provider is picked from the environment: `RESEND_API_KEY`, `POSTMARK_SERVER_TOKEN`,
+`SENDGRID_API_KEY`, `MAILGUN_API_KEY` + `MAILGUN_DOMAIN`, or `SES_REGION` (with AWS
+credentials). With none set, mail goes to a local outbox you can read with
+`email.outbox()`, which is what development and tests use. `{{x}}` is escaped in HTML,
+`{{{x}}}` is not, and a text part is derived from the HTML when you give none. Every
+message is recorded with its status (`email.get(id)`, `email.list()`); provider
+outages are retried, rejected messages are marked failed.
+
+### Channels
+
+Name your destinations once and send to them by name:
+
+```ts
+defineServer({
+  channels: {
+    ops: { kind: "slack" },                         // OPS_WEBHOOK_URL
+    alerts: { kind: "discord", urlEnv: "DISCORD_ALERTS" },
+    phone: { kind: "telegram", chatId: "123456" },  // TELEGRAM_BOT_TOKEN
+    partner: { kind: "webhook" },                   // PARTNER_WEBHOOK_URL, signed with PARTNER_WEBHOOK_SECRET
+    admins: { kind: "email", to: ["admin@acme.com"] },
+  },
+});
+
+await channel("ops").send({ title: "Deploy finished", text: "v1.4.2 is live", level: "success", fields: { env: "prod" } });
+await channel("inbox").send({ to: user.id, title: "Export ready", text: "Your CSV is ready", url: "/exports/42" });
+await inbox(user.id).list({ unread: true });
+```
+
+`inbox` is always available: items are stored per recipient and, with realtime
+configured, published to the room `inbox-<recipient>`. Every other kind is delivered
+by the queue with retries; Teams uses an Adaptive Card through a workflow webhook.
+
+### Forms
+
+```ts
+defineServer({
+  forms: {
+    contact: {
+      fields: {
+        email: { type: "email", required: true },
+        message: { type: "textarea", required: true, max: 5000 },
+      },
+      notify: { channel: "ops", email: "team@acme.com" },
+      redirect: "/thanks",
+    },
+  },
+});
+```
+
+```html
+<form method="post" action="/__plinth/forms/contact">
+  <input name="email" type="email" required>
+  <textarea name="message" required></textarea>
+  <input name="_gotcha" style="display:none" tabindex="-1" autocomplete="off">
+  <button>Send</button>
+</form>
+```
+
+Plain HTML posts get a redirect (`?submitted=contact`, or `?form_error=...`); `fetch`
+with JSON gets `{ ok, id }` or `{ ok: false, errors }`. Spam protection: the `_gotcha`
+honeypot (spam is stored as spam and answered like a success), a per-IP rate limit
+(10 per hour by default), optional Cloudflare Turnstile (`turnstile: true`,
+`TURNSTILE_SECRET_KEY`), and same-origin posts only unless you list `origins`.
+Read submissions with `form("contact").list()`.
+
+### Comments
+
+```ts
+defineServer({ comments: { allowAnonymous: false }, realtime: { authorize: ... } });
+```
+
+```ts
+import { mountComments } from "plinthjs/comments/client";
+mountComments(); // a Comments button; select text first to anchor a comment to it
+```
+
+Signed-in users (or anyone, with `allowAnonymous`) comment on a page, reply in
+threads, resolve and reopen; only authors edit or delete their own comments (pass
+`identify` to plug in your own users and moderators). Text is never rendered as
+HTML. With realtime, the widget listens on the page's room (`comments.pageRoom(page)`,
+which your `authorize` must allow) and updates live. Server code can use
+`comments.list/add/update/delete` directly.
+
+### Sync
+
+Offline-first collections of JSON documents, one set per scope (usually per user):
+
+```ts
+defineServer({
+  sync: {
+    collections: {
+      todos: { scope: async (req) => (await auth.getUser(req))?.id ?? null, conflict: "merge" },
+    },
+  },
+});
+```
+
+```ts
+import { createSyncStore } from "plinthjs/sync/client";
+const todos = createSyncStore<{ title: string; done: boolean }>("todos");
+todos.subscribe(() => render(todos.list()));
+todos.put(crypto.randomUUID(), { title: "Buy milk", done: false }); // local now, pushed in the background
+```
+
+Every write gets the next version in its scope; clients pull changes since their
+cursor and push edits with the version they started from. When the server has moved
+on, the collection's rule decides: `server-wins` (default), `client-wins`, `merge`
+(fields the client changed win) or your own function. The client keeps its copy and
+pending edits in `localStorage`, retries when back online, and syncs instantly when
+the server announces changes over realtime (room `syncRoom(collection, scope)`).
+Server code writes with `sync("todos").scope(userId).put(id, doc)`.
+
+### Device
+
+State that belongs to a browser rather than an account: theme, dismissed banners, a
+cart before sign-in, timezone.
+
+```ts
+import { createDevice } from "plinthjs/device/client";
+const device = createDevice();
+device.set("theme", "dark"); // local at once, synced to the server
+device.get("theme");
+```
+
+```ts
+defineServer({ device: true, routes: { "GET /": async (req) => render({ theme: await device.get(req, "theme") }) } });
+```
+
+The browser is identified by a random id in an HttpOnly cookie; state is kept in KV
+for a year and capped at 16 KB. The client also records timezone, language, color
+scheme and viewport under `env`.
+
+### i18n
+
+```ts
+defineServer({
+  i18n: {
+    defaultLocale: "en",
+    messages: {
+      en: { cart: { items: "{count, plural, =0 {Your cart is empty} one {# item} other {# items}}" } },
+      fr: { cart: { items: "{count, plural, =0 {Votre panier est vide} one {# article} other {# articles}}" } },
+    },
+  },
+});
+
+const t = i18n.from(request);   // ?lang=, the plinth_locale cookie, then Accept-Language
+t("cart.items", { count: 3 });
+```
+
+```ts
+import { loadI18n } from "plinthjs/i18n";
+const t = await loadI18n();     // fetches /__plinth/i18n/<locale>
+```
+
+Messages support `{name}`, `plural` (with `=N` and `#`), `selectordinal`, `select`,
+and `number` / `date` / `time` formats through `Intl`. Lookups fall back from
+`fr-CA` to `fr` to the default locale; missing keys return the key and are logged
+once. `createI18n` works without a server.
+
 ## Routes
 
 ```ts
@@ -518,6 +700,8 @@ your static assets and SPA.
 | Realtime | yes | yes | Durable Objects | no | no |
 | Compress | gzip | gzip | edge | edge | gzip |
 | Workspace, Sandbox, Content, Browser, Choices, UI, Forge, virtual Shell | yes | yes | yes | yes | yes |
+| Email, Channels, Forms, Comments, Sync, Device, i18n | yes | yes | yes | yes | yes |
+| Live updates for Comments, Sync and inbox | yes | yes | yes | no (polling) | no (polling) |
 | `shell.host()` | yes | yes | no | no | no |
 
 The build checks the app against this table and fails with a clear message when

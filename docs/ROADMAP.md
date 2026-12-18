@@ -50,6 +50,22 @@ A native Cloudflare Workflows backend may be offered later as an option.
 Possible later: remote sandbox drivers (containers, Python), the Cloudflare Browser
 Rendering binding, vector search for Sources.
 
-## 0.5: application primitives (next)
+## 0.5 (done): application primitives
 
-Channels, Email, Forms, Comments, Sync, Device, i18n.
+| Primitive | Implementation (every adapter) |
+| --- | --- |
+| Email | Resend, Postmark, SendGrid, Mailgun, SES over HTTP; local outbox; queued with retries |
+| Channels | Slack, Discord, Telegram, Teams, signed webhook, email, in-app inbox |
+| Forms | Validation, honeypot, rate limit, Turnstile, storage, notifications |
+| Comments | Threads anchored to pages and selections; drop-in widget; live over Realtime |
+| Sync | Versioned documents per scope, conflict rules, offline browser store |
+| Device | Per-browser state in KV behind an HttpOnly cookie, local-first client |
+| i18n | ICU message subset with Intl plurals and formats, locale negotiation, client bundles |
+
+All seven phases of the project brief are now implemented.
+
+## Next
+
+- A real deployment of the example app to each platform, and fixes from it.
+- Publish to npm as `plinthjs`.
+- Deno and Netlify adapters; hosted pub/sub for live updates on Vercel and AWS.

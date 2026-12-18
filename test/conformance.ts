@@ -5,7 +5,9 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { setPlatform, type Platform } from "../src/runtime/platform.js";
 import { resetMigrationState, setAppMigrations } from "../src/primitives/db.js";
-import { db, sql, kv, blob, queue, auth, rateLimit, defineServer, workflow, daemon, workspace, shell, source, sandbox, type ServerApp } from "../src/index.js";
+import { db, sql, kv, blob, queue, auth, rateLimit, defineServer, workflow, daemon, workspace, shell, source, sandbox, sync, email, channel, inbox, form, comments, type ServerApp } from "../src/index.js";
+import { setEmailConfig } from "../src/primitives/email.js";
+import { setChannelsConfig } from "../src/primitives/channels.js";
 
 export function runConformance(
   label: string,
@@ -192,6 +194,30 @@ export function runConformance(
       });
       expect(r.ok).toBe(true);
       expect(typeof r.value).toBe("number");
+    });
+
+    it("sync, email outbox, inbox, comments: 0.5 storage on this database", async () => {
+      const scope = sync("conf").scope(`s-${Date.now()}`);
+      const a = await scope.put("a", { n: 1 });
+      const b = await scope.put("b", { n: 2 });
+      expect(b.version).toBe(a.version + 1);
+      const pushed = await scope.push([{ id: "a", data: { n: 10 }, base: a.version }, { id: "b", data: { n: 20 }, base: 0 }]);
+      expect(pushed.conflicts).toEqual(["b"]);
+      expect((await scope.changes(b.version)).changes.map((c) => [c.id, c.data])).toEqual([["a", { n: 10 }]]);
+      await scope.delete("a");
+      expect((await scope.list()).map((d) => d.id)).toEqual(["b"]);
+
+      setEmailConfig({ from: "conf@acme.test" });
+      setChannelsConfig({});
+      const id = await email.sendNow({ to: "x@acme.test", subject: "Conformance", text: "ok" });
+      expect(id.status).toBe("sent");
+      expect((await email.outbox({ to: "x@acme.test" }))[0]?.subject).toBe("Conformance");
+      const who = `u-${Date.now()}`;
+      await channel("inbox").send({ to: who, text: "hello" });
+      expect(await inbox(who).unreadCount()).toBe(1);
+      const c = await comments.add({ page: "/conf", body: "Looks good", author: { id: who, name: "Conf" } });
+      expect((await comments.list("/conf"))[0]?.id).toBe(c.id);
+      expect(await form("conf").count()).toBe(0);
     });
 
     it("router: the same app answers identically", async () => {

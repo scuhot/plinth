@@ -27,6 +27,13 @@ the Vite dev server, on Node and on Cloudflare Workers.
 | `POST /api/choices` turns a message into buttons | Choices + UI |
 | `GET /api/panel` and its form / button actions | UI |
 | Sign in with GitHub (`/__plinth/forge/github/start`) | Forge |
+| Welcome mail on sign-up, in the visitor's language | Email + i18n |
+| `GET /api/inbox`; feedback posted to Slack when `OPS_WEBHOOK_URL` is set | Channels |
+| `POST /__plinth/forms/feedback` | Forms |
+| `/__plinth/comments` (any page) | Comments |
+| `todos` collection; `POST /api/todos/from-note/:id` writes into it | Sync |
+| `/__plinth/device` | Device |
+| `GET /api/hello` in English or French | i18n |
 
 ## Run
 

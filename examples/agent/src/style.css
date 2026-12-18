@@ -1,0 +1,14 @@
+:root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+body { margin: 0; background: Canvas; color: CanvasText; }
+main { max-width: 640px; margin: 3rem auto; padding: 0 1rem; }
+h1 { font-size: 1.4rem; margin-bottom: 0.25rem; }
+p.muted { opacity: 0.65; margin-top: 0; }
+form { display: grid; gap: 0.5rem; margin: 1rem 0; }
+input, textarea, button { font: inherit; padding: 0.55rem 0.7rem; border-radius: 8px; border: 1px solid color-mix(in srgb, CanvasText 25%, transparent); background: Canvas; color: CanvasText; }
+button { cursor: pointer; background: CanvasText; color: Canvas; border: none; }
+button.link { background: none; color: inherit; text-decoration: underline; padding: 0; }
+ul { list-style: none; padding: 0; display: grid; gap: 0.75rem; }
+li { border: 1px solid color-mix(in srgb, CanvasText 15%, transparent); border-radius: 10px; padding: 0.75rem 1rem; }
+li small { opacity: 0.65; display: block; margin-top: 0.35rem; }
+.row { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+.error { color: #d33; }

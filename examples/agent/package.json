@@ -1,0 +1,20 @@
+{
+  "name": "plinth-example-agent",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "build:node": "PLINTH_ADAPTER=node vite build",
+    "build:cloudflare": "PLINTH_ADAPTER=cloudflare vite build",
+    "start": "node dist/server/index.mjs",
+    "deploy:cloudflare": "npm run build:cloudflare && wrangler deploy -c dist/wrangler.json"
+  },
+  "dependencies": {
+    "plinthjs": "file:../.."
+  },
+  "devDependencies": {
+    "vite": "^7.3.8",
+    "wrangler": "^4.50.0"
+  }
+}

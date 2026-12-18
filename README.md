@@ -1,0 +1,298 @@
+# Plinth
+
+**Portable server primitives for Vite apps.** One Vite plugin and one API for the
+server side of your app: database, key-value, blob storage, background queues,
+cron schedules, typed config, structured logs, rate limiting, auth, an AI gateway,
+an MCP server and signed webhooks. Write it once, then build the same code for
+**Node** or **Cloudflare Workers** by changing one environment variable.
+
+```ts
+// server/index.ts
+import { defineServer, db, sql, queue, auth, ai } from "plinthjs";
+
+export default defineServer({
+  migrations: [{ name: "001_notes", sql: "CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, summary TEXT)" }],
+
+  routes: {
+    "POST /api/notes": async (request) => {
+      const user = await auth.requireUser(request);
+      const { title } = await request.json();
+      const note = await db.first<{ id: number }>(sql`INSERT INTO notes (title) VALUES (${title}) RETURNING *`);
+      await queue("summarize").send({ id: note!.id });
+      return Response.json(note, { status: 201 });
+    },
+  },
+
+  queues: {
+    summarize: async ({ id }) => {
+      const { text } = await ai.chat({ model: "fast", messages: [{ role: "user", content: `Summarize note ${id}` }] });
+      await db.run(sql`UPDATE notes SET summary = ${text} WHERE id = ${id}`);
+    },
+  },
+
+  ai: { models: { fast: ["groq/llama-3.1-8b-instant", "openai/gpt-4.1-mini"] } },
+});
+```
+
+```bash
+vite                                # dev: API routes, queues and cron run inside the Vite dev server
+PLINTH_ADAPTER=node vite build      # -> dist/client + dist/server/index.mjs (node dist/server/index.mjs)
+PLINTH_ADAPTER=cloudflare vite build  # -> dist/client + dist/worker + dist/wrangler.json (wrangler deploy -c dist/wrangler.json)
+```
+
+No code changes between the three.
+
+## Status
+
+`0.1.0`, an MVP. The twelve primitives below are implemented and tested on both
+adapters. The rest of the roadmap is in [docs/ROADMAP.md](docs/ROADMAP.md).
+
+## Install
+
+```bash
+npm install plinthjs
+```
+
+Requires Node 22.13+ (Plinth uses the built-in `node:sqlite`) and Vite 6+.
+
+```ts
+// vite.config.ts
+import { defineConfig } from "vite";
+import { plinth } from "plinthjs/vite";
+
+export default defineConfig({
+  plugins: [plinth()],
+});
+```
+
+Then create `server/index.ts` that default-exports `defineServer(...)`.
+
+## Primitives
+
+| Primitive | API | Node adapter | Cloudflare adapter |
+| --- | --- | --- | --- |
+| Database | `db.query`, `db.first`, `db.run`, `db.batch`, `` sql`...` ``, migrations | SQLite (`node:sqlite`) | D1 |
+| KV | `kv.get/set/delete/has/list/cached`, TTL | SQLite table | Workers KV |
+| Blob | `blob.put/get/head/delete/list`, `toResponse()` | Local filesystem | R2 |
+| Queue | `queue(name).send()`, `queues: { name: handler }` | Durable SQLite queue | Cloudflare Queues |
+| Schedule | `schedules: { name: { cron, run } }` | In-process cron | Cron Triggers |
+| Env | `defineEnv({ KEY: e.string() })` | `process.env`, `.env` | Vars and secrets |
+| Logs | `log.info/warn/error/child` (JSON lines) | stdout | Workers Logs |
+| Rate limit | `rateLimit({ key, limit, window })` | Built on Database | Built on Database |
+| Auth | `auth.signUp/signIn/getUser/requireUser/signOut` | Built on Database | Built on Database |
+| AI gateway | `ai.chat/stream/json/handle`, aliases and fallback | `fetch` | `fetch` |
+| MCP server | `mcp: { tools }`, served at `/mcp` | Streamable HTTP | Streamable HTTP |
+| Webhooks | `webhooks.sign/verify/send` (Standard Webhooks) | Built on Queue | Built on Queue |
+
+The first six are *platform drivers*: each adapter implements them once. The other
+six are written only against those drivers, so every new adapter gets them for free.
+SQL is the SQLite dialect everywhere, so queries and migrations are portable.
+
+### Database
+
+```ts
+import { db, sql } from "plinthjs";
+
+const rows = await db.query<{ id: number }>("SELECT id FROM notes WHERE done = ?", [0]);
+const note = await db.first(sql`SELECT * FROM notes WHERE id = ${id}`); // values are bound, never interpolated
+await db.batch([sql`UPDATE a SET n = n - 1`, sql`UPDATE b SET n = n + 1`]); // atomic
+```
+
+Migrations are listed in `defineServer({ migrations })` and applied in order on first
+use, on every adapter. Applied names are tracked in `_plinth_migrations`.
+
+### KV and Blob
+
+```ts
+await kv.set("session:abc", { userId }, { ttl: 3600 });
+const stats = await kv.cached("stats", 300, computeStats);
+
+await blob.put(`avatars/${user.id}`, await request.arrayBuffer(), { contentType: "image/png" });
+return (await blob.get(`avatars/${user.id}`))?.toResponse();
+```
+
+### Queue and Schedule
+
+```ts
+await queue("emails").send({ to }, { delay: 60 });
+
+defineServer({
+  queues: { emails: { maxRetries: 5, handler: async (body, { attempt }) => sendEmail(body) } },
+  schedules: { digest: { cron: "0 8 * * 1-5", run: sendDigest } }, // UTC on every adapter
+});
+```
+
+Failed messages are retried with exponential backoff (2s, 4s, 8s ... capped at 5 min)
+and dropped after `maxRetries`, logged as an error (on Node they are kept in a
+`dead_jobs` table).
+
+### Env
+
+```ts
+export const config = defineEnv({
+  OPENAI_API_KEY: e.string().secret().optional(),
+  MAX_ITEMS: e.number().default(20),
+  MODE: e.enum(["prod", "staging"] as const),
+});
+defineServer({ env: config }); // validated on the first request; a missing value fails loudly
+config.MAX_ITEMS; // number
+```
+
+### Auth
+
+Email and password with PBKDF2-SHA256 (100k iterations, portable across Node and
+Workers) and database-backed sessions. Browsers get an HttpOnly cookie
+(`auth.cookie(session)`); agents and scripts send `Authorization: Bearer <token>`.
+`auth.requireUser(request)` returns the user or makes the route answer 401.
+
+### Rate limit
+
+```ts
+const result = await rateLimit({ key: `ip:${ip}`, limit: 10, window: 60 });
+if (!result.ok) return tooManyRequests(result); // 429 with Retry-After and RateLimit-* headers
+```
+
+Fixed window, counted with one atomic SQL upsert, so counts are exact on D1 as well.
+
+### AI gateway
+
+```ts
+defineServer({
+  ai: {
+    models: { fast: ["groq/llama-3.1-8b-instant", "google/gemini-2.5-flash-lite", "openai/gpt-4.1-mini"] },
+    providers: { local: { baseURL: "http://localhost:8080/v1" } }, // any OpenAI-compatible endpoint
+  },
+});
+
+const { text, target } = await ai.chat({ model: "fast", messages });
+const data = await ai.json<{ tags: string[] }>({ model: "fast", messages });
+return ai.stream({ model: "fast", messages }); // SSE passthrough
+```
+
+Targets are tried in order. Providers without an API key are skipped; timeouts,
+429 and 5xx fall through to the next target; other 4xx stop. Built-in presets:
+`openai`, `anthropic`, `google`, `groq`, `openrouter`, `mistral`, `deepseek`,
+`ollama` (each reads its key from `<PROVIDER>_API_KEY`, `GEMINI_API_KEY` for Google).
+Mount `ai.handle` on `POST /v1/chat/completions` to offer an OpenAI-compatible
+gateway to other agents.
+
+### MCP server
+
+```ts
+defineServer({
+  mcp: {
+    name: "notes",
+    tools: {
+      search_notes: {
+        description: "Search notes",
+        inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+        handler: ({ query }) => db.query(sql`SELECT * FROM notes WHERE title LIKE ${"%" + query + "%"}`),
+      },
+    },
+  },
+});
+```
+
+Served at `/mcp` over Streamable HTTP (stateless JSON responses, protocol versions
+2025-06-18, 2025-03-26 and 2024-11-05). Set `MCP_TOKEN` to require
+`Authorization: Bearer <token>`; without it the endpoint is open.
+
+### Webhooks
+
+```ts
+const payload = await webhooks.verify(request, config.WEBHOOK_SECRET); // 400 on bad signature or stale timestamp
+await webhooks.send("https://example.com/hooks", { type: "note.created", id }, { secret });
+```
+
+Implements [Standard Webhooks](https://www.standardwebhooks.com) (`webhook-id`,
+`webhook-timestamp`, `webhook-signature`). Outbound deliveries go through the queue
+and retry up to 8 times.
+
+## Routes
+
+```ts
+routes: {
+  "GET /api/notes/:id": (request, { params, url, log, waitUntil }) => ...,
+  "POST /api/notes": ...,
+  "/api/any-method": ...,
+  "GET /files/*": (request, { params }) => params["*"],
+}
+```
+
+A handler returns a `Response`, a string (text/plain), any other value (JSON), or
+`null` (204). Throw `new HttpError(status, message)` for an error response; other
+errors become a 500 without leaking details. Paths no route matches fall through to
+your static assets and SPA.
+
+## Adapters
+
+### Node
+
+`PLINTH_ADAPTER=node vite build` writes `dist/server/index.mjs`, a single bundled
+file with no runtime dependencies. It serves routes, static assets (with SPA
+fallback), runs the queue worker and the scheduler. State lives in `.plinth/`
+(override with `PLINTH_DATA_DIR`); `PORT` and `HOST` set the listen address. Run one
+process per data directory.
+
+### Cloudflare
+
+`PLINTH_ADAPTER=cloudflare vite build` writes `dist/worker/index.js` and
+`dist/wrangler.json` with the D1, KV, R2, Queue, assets and cron bindings filled
+in. Resource IDs are optional: Wrangler provisions missing resources on the first
+`wrangler deploy`. To use existing ones, pass their IDs:
+
+```ts
+plinth({ cloudflare: { name: "my-app", d1DatabaseId: "...", kvNamespaceId: "...", r2BucketName: "...", queueName: "..." } })
+```
+
+Set secrets with `npx wrangler secret put NAME -c dist/wrangler.json`. Workers KV is
+eventually consistent across regions (Plinth keeps sessions and rate limits in D1 for
+that reason) and its TTLs have a 60-second minimum.
+
+## Testing your app
+
+```ts
+import { createTestClient } from "plinthjs/testing";
+import app from "../server/index";
+
+const client = createTestClient(app, { OPENAI_API_KEY: "test" });
+const res = await client.fetch("/api/notes", { method: "POST", body: JSON.stringify({ title: "x" }) });
+await client.drainQueues();   // deliver queued jobs now
+await client.runSchedule("digest");
+client.close();
+```
+
+Each client gets a fresh in-memory database, KV and blob store.
+
+## Example
+
+[`examples/agent`](examples/agent) is an agent notebook that uses every primitive:
+auth, notes in the database, attachments in blob storage, AI summaries in a queue
+job with provider fallback, an hourly cleanup schedule, rate-limited sign-in, an
+OpenAI-compatible gateway endpoint, signed webhooks and an MCP server with
+`list_notes`, `add_note` and `search_notes` tools.
+
+```bash
+npm install
+npm run build            # builds the library
+cd examples/agent
+cp .env.example .env
+npm run dev
+```
+
+## Development
+
+```bash
+npm install
+npm run check   # typecheck, tests (both adapters, via Miniflare for Cloudflare), build
+```
+
+The adapter conformance suite in `test/conformance.ts` runs the same tests against
+the Node drivers and against real D1, KV and R2 implementations from Miniflare.
+A new adapter is done when it passes that suite.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the pieces fit together.
+
+## License
+
+MIT

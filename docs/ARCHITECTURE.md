@@ -1,0 +1,89 @@
+# Architecture
+
+```
+server/index.ts  ──►  Vite plugin  ──►  Unified API  ──►  Adapter  ──►  Cloud
+(defineServer)       (dev + build)     (primitives)     (drivers)     (Node, Cloudflare)
+```
+
+## Layers
+
+### 1. Vite plugin (`src/vite`)
+
+- **Dev.** Creates a Node platform in `.plinth/dev`, loads `server/index.ts` through
+  Vite's SSR module loader (so server code hot-reloads with no restart), and mounts a
+  middleware in front of Vite's own. Requests a route matches are answered by the app;
+  everything else falls through to Vite. The queue worker and the cron scheduler run
+  in the same process and always use the latest version of the server module.
+- **Build.** After the client build (written to `dist/client`), the plugin writes a
+  small entry file for the selected adapter and runs a second Vite build in SSR mode
+  that bundles the app, Plinth and every dependency into one file:
+  `dist/server/index.mjs` for Node, `dist/worker/index.js` for Cloudflare. For
+  Cloudflare it also loads the app once to read its cron schedules and writes
+  `dist/wrangler.json` with every binding.
+
+The adapter is chosen at build time with `PLINTH_ADAPTER` (or the plugin's `adapter`
+option). App code never imports an adapter.
+
+### 2. Unified API (`src/primitives`, `src/runtime`)
+
+`defineServer` compiles routes, queue consumers, schedules, migrations, AI config and
+MCP tools into a `ServerApp` with four entry points every adapter calls:
+
+| Entry point | Called by |
+| --- | --- |
+| `fetch(request, platform)` | HTTP requests. Returns `null` when no route matches. |
+| `runQueue(name, body, attempt, platform)` | Queue delivery. Throws to request a retry. |
+| `runSchedules(platform, { when, cron, name })` | Cron ticks. |
+| `maxRetries(name)` | The adapter's retry decision. |
+
+Primitives are module-level objects (`db`, `kv`, `blob`, ...) that resolve the active
+platform on each call, so they can be used anywhere in server code without passing a
+context around.
+
+### 3. Platform drivers (`src/runtime/platform.ts`)
+
+An adapter implements five small interfaces: `DbDriver`, `KvDriver`, `BlobDriver`,
+`QueueDriver` and an `env` record (plus `waitUntil`). That is the entire porting
+surface. Auth, rate limiting, webhooks, the AI gateway and MCP are written against
+these drivers only, so a new adapter gets them for free.
+
+Design choices that keep behavior identical across adapters:
+
+- **SQL is SQLite everywhere** (`node:sqlite`, D1; later libSQL/Turso, Durable Object
+  SQLite). Migrations and queries do not change between targets.
+- **Strong consistency lives in the database.** Sessions and rate-limit counters use the
+  database, not KV, because Workers KV is eventually consistent.
+- **Cron is evaluated in UTC** with the same 5-field matcher on Node that Cloudflare
+  Cron Triggers use.
+- **One physical queue per app.** Named queues are multiplexed into one Cloudflare
+  Queue (message envelope `{ queue, body }`), so adding a queue never needs new
+  infrastructure.
+- **Passwords use PBKDF2 at 100k iterations**, the maximum Workers allows, so hashes
+  move between targets.
+
+### 4. Adapters (`src/adapters`)
+
+| Driver | Node | Cloudflare |
+| --- | --- | --- |
+| Database | `node:sqlite`, WAL, transactions for batch | D1, `batch()` is atomic |
+| KV | SQLite table with expiry | Workers KV (TTL >= 60s) |
+| Blob | Files + JSON metadata sidecars | R2 with HTTP and custom metadata |
+| Queue | SQLite jobs table, polling worker, backoff, `dead_jobs` | Cloudflare Queues, `retry({ delaySeconds })` |
+| Schedule | Minute ticker | Cron Triggers via `scheduled()` |
+| Static assets | Built-in file server with SPA fallback | Workers Static Assets (`ASSETS` binding) |
+
+## Conformance
+
+`test/conformance.ts` is the contract. It runs against the Node drivers (in memory
+and on disk) and against Cloudflare drivers backed by Miniflare's real D1, KV and R2.
+Handler-level tests cover the Cloudflare `queue()` and `scheduled()` entry points, and
+`test/build.test.ts` builds the example app for both adapters through the Vite plugin.
+
+## Known limits (0.1)
+
+- The nested server build does not inherit plugins or aliases from your
+  `vite.config.ts`; use relative imports or packages in server code.
+- The Node adapter assumes one process per data directory (SQLite file locking keeps
+  it safe, but the queue worker is not designed for several competing processes).
+- Webhook signing secrets for outbound deliveries are stored in the queue message.
+- MCP runs in stateless mode: no server-initiated notifications or sessions.

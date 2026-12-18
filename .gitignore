@@ -1,0 +1,8 @@
+node_modules
+dist
+.plinth
+.plinth-tmp
+.wrangler
+.env
+.dev.vars
+*.log

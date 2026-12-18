@@ -1,0 +1,75 @@
+{
+  "name": "plinthjs",
+  "version": "0.1.0",
+  "description": "Portable server primitives for Vite apps: one API for database, KV, blob, queues, schedules, auth, AI gateway, MCP and webhooks, deployable to Node or Cloudflare without code changes.",
+  "license": "MIT",
+  "author": "scuhot",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/scuhot/plinth.git"
+  },
+  "keywords": [
+    "vite",
+    "vite-plugin",
+    "server",
+    "cloudflare",
+    "workers",
+    "node",
+    "mcp",
+    "ai",
+    "agents",
+    "portable"
+  ],
+  "engines": {
+    "node": ">=22.13"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./vite": {
+      "types": "./dist/vite/index.d.ts",
+      "default": "./dist/vite/index.js"
+    },
+    "./adapters/node": {
+      "types": "./dist/adapters/node/index.d.ts",
+      "default": "./dist/adapters/node/index.js"
+    },
+    "./adapters/cloudflare": {
+      "types": "./dist/adapters/cloudflare/index.d.ts",
+      "default": "./dist/adapters/cloudflare/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "default": "./dist/testing.js"
+    }
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm test && npm run build"
+  },
+  "peerDependencies": {
+    "vite": ">=6.0.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20251201.0",
+    "@types/node": "^22.10.0",
+    "miniflare": "^4.20251201.0",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.8",
+    "vitest": "^3.2.7",
+    "wrangler": "^4.50.0"
+  },
+  "workspaces": [
+    "examples/*"
+  ]
+}

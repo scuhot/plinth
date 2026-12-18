@@ -1,6 +1,6 @@
 # Example: agent notebook
 
-A small app that uses every Plinth 0.1 primitive. The same `server/index.ts` runs in
+A small app that uses every Plinth primitive. The same `server/index.ts` runs in
 the Vite dev server, on Node and on Cloudflare Workers.
 
 | Feature | Primitive |
@@ -15,6 +15,10 @@ the Vite dev server, on Node and on Cloudflare Workers.
 | `note.summarized` events | Webhooks |
 | `list_notes`, `add_note`, `search_notes` tools at `/mcp` | MCP server |
 | `APP_NAME`, `WEBHOOK_URL`, ... | Env |
+| "Remind me" that sleeps or is cancelled by an event | Workflow |
+| Live note list and reminder pings per user | Realtime |
+| `GET /api/stats` counters refreshed every 30 s | Daemon |
+| Gzip on Node, edge compression on Cloudflare | Compress |
 
 ## Run
 

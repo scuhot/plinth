@@ -1,7 +1,7 @@
 {
   "name": "plinthjs",
-  "version": "0.1.0",
-  "description": "Portable server primitives for Vite apps: one API for database, KV, blob, queues, schedules, auth, AI gateway, MCP and webhooks, deployable to Node or Cloudflare without code changes.",
+  "version": "0.2.0",
+  "description": "Portable server primitives for Vite apps: one API for database, KV, blob, queues, cron, durable workflows, daemons, realtime rooms, auth, AI gateway, MCP and webhooks, deployable to Node or Cloudflare without code changes.",
   "license": "MIT",
   "author": "scuhot",
   "type": "module",
@@ -10,16 +10,20 @@
     "url": "git+https://github.com/scuhot/plinth.git"
   },
   "keywords": [
+    "agents",
+    "ai",
+    "cloudflare",
+    "durable-objects",
+    "mcp",
+    "node",
+    "portable",
+    "realtime",
+    "server",
     "vite",
     "vite-plugin",
-    "server",
-    "cloudflare",
+    "websocket",
     "workers",
-    "node",
-    "mcp",
-    "ai",
-    "agents",
-    "portable"
+    "workflows"
   ],
   "engines": {
     "node": ">=22.13"
@@ -63,6 +67,7 @@
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20251201.0",
     "@types/node": "^22.10.0",
+    "@types/ws": "^8.18.2",
     "miniflare": "^4.20251201.0",
     "typescript": "^5.9.3",
     "vite": "^7.3.8",
@@ -71,5 +76,8 @@
   },
   "workspaces": [
     "examples/*"
-  ]
+  ],
+  "dependencies": {
+    "ws": "^8.23.3"
+  }
 }

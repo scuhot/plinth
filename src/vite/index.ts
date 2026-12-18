@@ -46,7 +46,7 @@ export function plinth(options: PlinthOptions = {}): Plugin {
   let entryPath: string;
   let adapter: AdapterName;
   let devPlatform: NodePlatform | null = null;
-  let stopBackground: (() => void) | null = null;
+  let stopBackground: (() => Promise<void>) | null = null;
 
   return {
     name: "plinth",
@@ -92,8 +92,15 @@ export function plinth(options: PlinthOptions = {}): Plugin {
           return null;
         }
       });
-      server.httpServer?.once("close", () => {
-        stopBackground?.();
+      // WebSocket upgrades for realtime rooms; everything else (Vite HMR) passes through.
+      server.httpServer?.on("upgrade", (req, socket, head) => {
+        if (req.headers["sec-websocket-protocol"] === "vite-hmr") return;
+        devPlatform?.realtimeHub
+          .handleUpgrade(req, socket, head, () => loadApp().catch(() => null), devPlatform)
+          .catch(() => socket.destroy());
+      });
+      server.httpServer?.once("close", async () => {
+        await stopBackground?.();
         devPlatform?.close();
         devPlatform = null;
       });
@@ -129,7 +136,10 @@ export function plinth(options: PlinthOptions = {}): Plugin {
       const entryCode = isCf
         ? `import app from ${JSON.stringify(entryPath)};
 import { createWorker } from "plinthjs/adapters/cloudflare";
-export default createWorker(app);`
+const worker = createWorker(app);
+export default worker.handlers;
+export const PlinthRoom = worker.PlinthRoom;
+export const PlinthDaemon = worker.PlinthDaemon;`
         : `import app from ${JSON.stringify(entryPath)};
 import { serve } from "plinthjs/adapters/node";
 import { fileURLToPath } from "node:url";
@@ -237,6 +247,15 @@ function writeWranglerConfig(
       producers: [{ binding: "PLINTH_QUEUE", queue: queueName }],
       consumers: [{ queue: queueName, max_retries: 20, max_batch_size: 10 }],
     },
+    // Realtime rooms and daemons. Always declared (unused objects cost nothing), with one
+    // fixed migration tag so adding either feature later never needs a new migration.
+    durable_objects: {
+      bindings: [
+        { name: "PLINTH_REALTIME", class_name: "PlinthRoom" },
+        { name: "PLINTH_DAEMON", class_name: "PlinthDaemon" },
+      ],
+    },
+    migrations: [{ tag: "plinth-v1", new_sqlite_classes: ["PlinthRoom", "PlinthDaemon"] }],
     ...(crons.length ? { triggers: { crons } } : {}),
     ...(cf.vars ? { vars: cf.vars } : {}),
     ...cf.wrangler,

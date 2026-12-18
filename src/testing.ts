@@ -6,8 +6,12 @@ export interface TestClient {
   platform: NodePlatform;
   /** Send a request to the app. Paths are resolved against http://test.local. */
   fetch(path: string, init?: RequestInit): Promise<Response>;
-  /** Deliver every queued message now, including delayed ones, until the queue is empty. */
-  drainQueues(): Promise<void>;
+  /**
+   * Deliver queued messages that are due, repeating until none are left. Pass
+   * `ignoreDelay: true` to also deliver delayed messages (retries, workflow sleeps) now;
+   * to test time-based behavior instead, move the clock (e.g. vi.setSystemTime) and drain again.
+   */
+  drainQueues(options?: { ignoreDelay?: boolean }): Promise<void>;
   /** Run a schedule by name. */
   runSchedule(name: string): Promise<void>;
   close(): void;
@@ -26,9 +30,10 @@ export function createTestClient(app: ServerApp, env: Record<string, string | un
       const res = await app.fetch(new Request(new URL(path, "http://test.local"), init), platform);
       return res ?? Response.json({ error: "not_found" }, { status: 404 });
     },
-    async drainQueues() {
+    async drainQueues(options = {}) {
       for (let i = 0; i < 100 && platform.queue.pending() > 0; i++) {
-        await platform.queue.drain(app, platform, { ignoreDelay: true });
+        const delivered = await platform.queue.drain(app, platform, { ignoreDelay: options.ignoreDelay ?? false });
+        if (delivered === 0) break;
       }
     },
     async runSchedule(name) {

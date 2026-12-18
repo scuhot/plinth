@@ -5,11 +5,17 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { setPlatform, type Platform } from "../src/runtime/platform.js";
 import { resetMigrationState, setAppMigrations } from "../src/primitives/db.js";
-import { db, sql, kv, blob, queue, auth, rateLimit, defineServer } from "../src/index.js";
+import { db, sql, kv, blob, queue, auth, rateLimit, defineServer, workflow, daemon, type ServerApp } from "../src/index.js";
 
 export function runConformance(
   label: string,
-  setup: () => Promise<{ platform: Platform; sentMessages?: () => unknown[]; teardown(): Promise<void> }>,
+  setup: () => Promise<{
+    platform: Platform;
+    sentMessages?: () => unknown[];
+    /** Deliver every queued message (ignoring delays) to the app until the queue is empty. */
+    deliverAll(app: ServerApp): Promise<void>;
+    teardown(): Promise<void>;
+  }>,
 ) {
   describe(`conformance: ${label}`, () => {
     let ctx: Awaited<ReturnType<typeof setup>>;
@@ -116,6 +122,37 @@ export function runConformance(
       expect((await auth.getUser(cookieReq))!.email).toBe("ada@example.com");
       await auth.signOut(req);
       expect(await auth.getUser(req)).toBeNull();
+    });
+
+    it("workflow: steps, events and completion on this database and queue", async () => {
+      let sideEffects = 0;
+      const app = defineServer({
+        workflows: {
+          order: async (input: { sku: string }, step) => {
+            const reserved = await step.do("reserve", async () => (sideEffects++, `res-${input.sku}`));
+            const paid = await step.waitForEvent<{ amount: number }>("paid", { timeout: 3600 });
+            await step.do("ship", async () => void sideEffects++);
+            return { reserved, amount: paid?.payload.amount ?? null };
+          },
+        },
+      });
+      await app.fetch(new Request("http://x/"), ctx.platform);
+      const wf = workflow("order");
+      const id = await wf.start({ sku: "A1" });
+      await ctx.deliverAll(app);
+      expect((await wf.get(id))!.status).toBe("waiting");
+      await wf.sendEvent(id, "paid", { amount: 42 });
+      await ctx.deliverAll(app);
+      const done = await wf.get(id);
+      expect(done).toMatchObject({ status: "completed", output: { reserved: "res-A1", amount: 42 } });
+      expect(sideEffects).toBe(2);
+    });
+
+    it("daemon: state persists on this database", async () => {
+      const app = defineServer({ daemons: { d: { every: 5, initialState: 0, tick: ({ state }) => (state as number) + 1 } } });
+      await app.runDaemon("d", ctx.platform);
+      await app.runDaemon("d", ctx.platform);
+      expect(await daemon("d").status()).toMatchObject({ state: 2, ticks: 2 });
     });
 
     it("router: the same app answers identically", async () => {

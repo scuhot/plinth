@@ -62,6 +62,11 @@ export interface QueueDriver {
   send(message: QueueMessage, options?: { delaySeconds?: number }): Promise<void>;
 }
 
+export interface RealtimeDriver {
+  publish(room: string, data: unknown): Promise<void>;
+  members(room: string): Promise<Array<{ id: string; identity: Record<string, unknown> }>>;
+}
+
 export interface Platform {
   /** Adapter name, for logs and diagnostics ("node", "cloudflare", ...). */
   name: string;
@@ -72,6 +77,10 @@ export interface Platform {
   env: Record<string, string | undefined>;
   /** Keep work alive after the response is sent, where the platform supports it. */
   waitUntil(promise: Promise<unknown>): void;
+  /** Realtime rooms, when the app configures them. */
+  realtime?: RealtimeDriver;
+  /** The platform compresses responses itself (e.g. at the edge), so Compress is skipped. */
+  edgeCompression?: boolean;
 }
 
 let current: Platform | null = null;

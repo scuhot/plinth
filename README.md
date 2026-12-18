@@ -2,8 +2,9 @@
 
 **Portable server primitives for Vite apps.** One Vite plugin and one API for the
 server side of your app: database, key-value, blob storage, background queues,
-cron schedules, typed config, structured logs, rate limiting, auth, an AI gateway,
-an MCP server and signed webhooks. Write it once, then build the same code for
+cron schedules, durable workflows, daemons, realtime WebSocket rooms, typed config,
+structured logs, rate limiting, response compression, auth, an AI gateway, an MCP
+server and signed webhooks. Write it once, then build the same code for
 **Node** or **Cloudflare Workers** by changing one environment variable.
 
 ```ts
@@ -44,8 +45,9 @@ No code changes between the three.
 
 ## Status
 
-`0.1.0`, an MVP. The twelve primitives below are implemented and tested on both
-adapters. The rest of the roadmap is in [docs/ROADMAP.md](docs/ROADMAP.md).
+`0.2.0`. The sixteen primitives below are implemented and tested on both
+adapters. The rest of the roadmap is in [docs/ROADMAP.md](docs/ROADMAP.md);
+changes are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Install
 
@@ -83,9 +85,14 @@ Then create `server/index.ts` that default-exports `defineServer(...)`.
 | AI gateway | `ai.chat/stream/json/handle`, aliases and fallback | `fetch` | `fetch` |
 | MCP server | `mcp: { tools }`, served at `/mcp` | Streamable HTTP | Streamable HTTP |
 | Webhooks | `webhooks.sign/verify/send` (Standard Webhooks) | Built on Queue | Built on Queue |
+| Workflow | `workflows: { name: (input, step) => ... }`, `workflow(name).start/get/sendEvent/cancel` | Journal on Database + Queue | Journal on D1 + Queues |
+| Daemon | `daemons: { name: { every, tick } }`, `daemon(name).status()` | In-process timer | Durable Object alarms |
+| Realtime | `realtime: { authorize, onMessage }`, `realtime.publish/members` | WebSocket server (`ws`) | Durable Objects, WebSocket Hibernation |
+| Compress | `compress: true \| { threshold } \| false` | gzip (`CompressionStream`) | At the edge |
 
-The first six are *platform drivers*: each adapter implements them once. The other
-six are written only against those drivers, so every new adapter gets them for free.
+The Database, KV, Blob, Queue and Env drivers (plus Realtime's transport) are
+implemented once per adapter. Everything else is written only against those
+drivers, so every new adapter gets it for free.
 SQL is the SQLite dialect everywhere, so queries and migrations are portable.
 
 ### Database
@@ -208,6 +215,91 @@ Implements [Standard Webhooks](https://www.standardwebhooks.com) (`webhook-id`,
 `webhook-timestamp`, `webhook-signature`). Outbound deliveries go through the queue
 and retry up to 8 times.
 
+### Workflow
+
+```ts
+defineServer({
+  workflows: {
+    onboarding: async ({ userId }, step) => {
+      const profile = await step.do("load-profile", () => loadProfile(userId));       // runs once, result journaled
+      await step.do("welcome-email", () => sendEmail(profile.email), { retries: 5 });
+      await step.sleep("wait-a-day", 86_400);                                           // durable: survives restarts and deploys
+      const reply = await step.waitForEvent<{ answer: string }>("survey", { timeout: 7 * 86_400 });
+      return reply ? reply.payload.answer : "no-reply";
+    },
+  },
+});
+
+const id = await workflow("onboarding").start({ userId }, { id: `onboarding-${userId}` }); // same id = idempotent
+await workflow("onboarding").sendEvent(id, "survey", { answer: "yes" });
+await workflow("onboarding").get(id); // { status, output, error, steps, ... }
+```
+
+Each instance replays from the top on every resume and skips the steps that already
+completed, so code outside `step.do` must be deterministic. Failing steps retry with
+backoff (`retries`, `backoff`), then fail the instance. Sleeps longer than 12 hours
+are chained automatically. Statuses: `queued`, `running`, `sleeping`, `waiting`,
+`completed`, `failed`, `cancelled`.
+
+### Daemon
+
+```ts
+defineServer({
+  daemons: {
+    poller: {
+      every: 15, // seconds, minimum 1
+      initialState: { cursor: null },
+      tick: async ({ state }) => {
+        const { items, cursor } = await fetchSince(state.cursor);
+        await queue("ingest").sendBatch(items);
+        return { cursor }; // persisted for the next tick
+      },
+    },
+  },
+});
+```
+
+A daemon is a loop that keeps running while the app is deployed, with sub-minute
+ticks (cron is per minute) and state that survives restarts. A tick that throws is
+recorded (`daemon(name).status().lastError`) and the loop continues. Ticks of one
+daemon never overlap.
+
+### Realtime
+
+```ts
+defineServer({
+  realtime: {
+    path: "/realtime", // clients connect to /realtime/<room>
+    authorize: async (request, room) => {
+      const user = await auth.getUser(request);
+      return user ? { userId: user.id } : null; // null rejects with 403
+    },
+    // Optional. Default: broadcast each client message to the rest of the room.
+    onMessage: ({ data, from, broadcast }) => broadcast({ ...data, by: from.identity.userId }),
+  },
+});
+
+await realtime.publish("room-1", { type: "refresh" }); // from routes, queues, workflows, daemons
+await realtime.members("room-1");
+```
+
+```ts
+// Browser
+const ws = new WebSocket(`wss://${location.host}/realtime/room-1`);
+ws.onmessage = (e) => console.log(JSON.parse(e.data)); // welcome / join / leave / message
+ws.send(JSON.stringify({ text: "hi" }));
+```
+
+On Cloudflare each room is a Durable Object using the WebSocket Hibernation API, so
+idle connections cost nothing.
+
+### Compress
+
+On by default: JSON, text, JS, XML and SVG responses of 1 KiB or more are gzipped
+when the client accepts it (static assets too, on Node). Cloudflare compresses at the
+edge, so Plinth skips it there. `compress: false` turns it off; `compress: { threshold }`
+changes the size cutoff.
+
 ## Routes
 
 ```ts
@@ -230,15 +322,16 @@ your static assets and SPA.
 
 `PLINTH_ADAPTER=node vite build` writes `dist/server/index.mjs`, a single bundled
 file with no runtime dependencies. It serves routes, static assets (with SPA
-fallback), runs the queue worker and the scheduler. State lives in `.plinth/`
+fallback and gzip) and WebSockets, and runs the queue worker, the scheduler and the
+daemons. State lives in `.plinth/`
 (override with `PLINTH_DATA_DIR`); `PORT` and `HOST` set the listen address. Run one
 process per data directory.
 
 ### Cloudflare
 
 `PLINTH_ADAPTER=cloudflare vite build` writes `dist/worker/index.js` and
-`dist/wrangler.json` with the D1, KV, R2, Queue, assets and cron bindings filled
-in. Resource IDs are optional: Wrangler provisions missing resources on the first
+`dist/wrangler.json` with the D1, KV, R2, Queue, Durable Object (realtime rooms and
+daemons), assets and cron bindings filled in. Resource IDs are optional: Wrangler provisions missing resources on the first
 `wrangler deploy`. To use existing ones, pass their IDs:
 
 ```ts
@@ -257,8 +350,10 @@ import app from "../server/index";
 
 const client = createTestClient(app, { OPENAI_API_KEY: "test" });
 const res = await client.fetch("/api/notes", { method: "POST", body: JSON.stringify({ title: "x" }) });
-await client.drainQueues();   // deliver queued jobs now
+await client.drainQueues();                       // deliver due queue messages (and workflow steps)
+await client.drainQueues({ ignoreDelay: true });  // ...including delayed ones
 await client.runSchedule("digest");
+// For workflow sleeps and timeouts, move the clock: vi.useFakeTimers({ toFake: ["Date"] }) + vi.setSystemTime(...)
 client.close();
 ```
 
@@ -268,9 +363,10 @@ Each client gets a fresh in-memory database, KV and blob store.
 
 [`examples/agent`](examples/agent) is an agent notebook that uses every primitive:
 auth, notes in the database, attachments in blob storage, AI summaries in a queue
-job with provider fallback, an hourly cleanup schedule, rate-limited sign-in, an
-OpenAI-compatible gateway endpoint, signed webhooks and an MCP server with
-`list_notes`, `add_note` and `search_notes` tools.
+job with provider fallback, reminders as a durable workflow (sleep or cancel by
+event), live updates over a per-user realtime room, a stats daemon, an hourly cleanup
+schedule, rate-limited sign-in, an OpenAI-compatible gateway endpoint, signed
+webhooks and an MCP server with `list_notes`, `add_note` and `search_notes` tools.
 
 ```bash
 npm install

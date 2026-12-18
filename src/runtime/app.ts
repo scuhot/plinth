@@ -8,6 +8,10 @@ import { AuthError } from "../primitives/auth.js";
 import { WebhookVerificationError, WEBHOOK_QUEUE, deliverWebhook, type WebhookDelivery } from "../primitives/webhooks.js";
 import { EnvError } from "../primitives/env.js";
 import { log, type Logger } from "../primitives/log.js";
+import { WORKFLOW_QUEUE, runWorkflowInstance, type WorkflowHandler } from "../primitives/workflow.js";
+import { runDaemonTick, type DaemonDefinition } from "../primitives/daemon.js";
+import { matchRealtimePath, type RealtimeConfig } from "../primitives/realtime.js";
+import { compressResponse, type CompressConfig } from "../primitives/compress.js";
 
 export class HttpError extends Error {
   constructor(
@@ -45,6 +49,14 @@ export interface ServerDefinition {
   mcp?: McpConfig;
   /** A defineEnv() result; validated on the first request so misconfiguration fails loudly. */
   env?: { $validate(): void };
+  /** Durable workflows, started with workflow(name).start(input). */
+  workflows?: Record<string, WorkflowHandler>;
+  /** Long-lived background loops with durable state. */
+  daemons?: Record<string, DaemonDefinition>;
+  /** WebSocket rooms. */
+  realtime?: RealtimeConfig;
+  /** Gzip responses (default on; skipped where the platform compresses at the edge). Set false to disable. */
+  compress?: boolean | CompressConfig;
 }
 
 interface CompiledRoute {
@@ -91,11 +103,17 @@ function routeScore(r: CompiledRoute): number {
   return wildcard + r.keys.length * 10 - r.pattern.length / 1000 + (r.method === "*" ? 1 : 0);
 }
 
+const encoder = new TextEncoder();
+
 function toResponse(result: RouteResult): Response {
   if (result instanceof Response) return result;
   if (result === undefined || result === null) return new Response(null, { status: 204 });
-  if (typeof result === "string") return new Response(result, { headers: { "content-type": "text/plain; charset=utf-8" } });
-  return Response.json(result);
+  // Encode up front so the length is known (lets Compress skip small bodies).
+  const [body, type] =
+    typeof result === "string"
+      ? [encoder.encode(result), "text/plain; charset=utf-8"]
+      : [encoder.encode(JSON.stringify(result)), "application/json"];
+  return new Response(body, { headers: { "content-type": type, "content-length": String(body.byteLength) } });
 }
 
 function errorResponse(err: unknown): Response {
@@ -132,6 +150,16 @@ export interface ServerApp {
   maxRetries(queueName: string): number;
   /** Run every schedule whose cron matches `when` (or the one named / with the given expression). */
   runSchedules(platform: Platform, options: { when?: Date; cron?: string; name?: string }): Promise<string[]>;
+  readonly daemons: Array<{ name: string; every: number }>;
+  /** Run one tick of a daemon. Never throws for tick errors (they are recorded). */
+  runDaemon(name: string, platform: Platform): Promise<void>;
+  readonly realtime: RealtimeConfig | null;
+  /** The room a WebSocket upgrade request is for, or null when it is not a realtime path. */
+  matchRealtime(pathname: string): string | null;
+  /** Runs `realtime.authorize`. Returns the identity, or null to reject. */
+  authorizeRealtime(request: Request, room: string, platform: Platform): Promise<Record<string, unknown> | null>;
+  /** Make this platform the active one (used by adapters for work outside fetch/queue/schedules). */
+  activate(platform: Platform): void;
 }
 
 export function defineServer(definition: ServerDefinition): ServerApp {
@@ -149,6 +177,17 @@ export function defineServer(definition: ServerDefinition): ServerApp {
     handler: (body: WebhookDelivery, ctx) => deliverWebhook(body, ctx.attempt),
     maxRetries: 8,
   });
+  const workflows = new Map<string, WorkflowHandler>(Object.entries(definition.workflows ?? {}));
+  queues.set(WORKFLOW_QUEUE, {
+    handler: (body: { id: string; token?: string }) => runWorkflowInstance(workflows, body),
+    maxRetries: 10,
+  });
+  const daemonDefs = new Map<string, DaemonDefinition>(Object.entries(definition.daemons ?? {}));
+  for (const [name, d] of daemonDefs) {
+    if (!(d.every >= 1)) throw new Error(`[plinth] Daemon "${name}": every must be at least 1 second`);
+  }
+  const compress =
+    definition.compress === false ? null : typeof definition.compress === "object" ? definition.compress : {};
 
   const schedules = Object.entries(definition.schedules ?? {}).map(([name, def]) => ({
     name,
@@ -178,44 +217,73 @@ export function defineServer(definition: ServerDefinition): ServerApp {
     }
   };
 
-  return {
+async function handle(request: Request, platform: Platform): Promise<Response | null> {
+    const url = new URL(request.url);
+    const requestId = request.headers.get("x-request-id") ?? crypto.randomUUID();
+    const reqLog = log.child({ requestId, method: request.method, path: url.pathname });
+    try {
+      ensureActive(platform);
+      if (mcpHandler && (url.pathname === mcpPath || url.pathname === mcpPath + "/")) {
+        return await mcpHandler(request);
+      }
+      let pathMatched = false;
+      for (const route of routes) {
+        const m = route.regex.exec(url.pathname);
+        if (!m) continue;
+        pathMatched = true;
+        const methodOk =
+          route.method === "*" || route.method === request.method || (route.method === "GET" && request.method === "HEAD");
+        if (!methodOk) continue;
+        const params: Record<string, string> = {};
+        route.keys.forEach((k, i) => (params[k] = decodeURIComponent(m[i + 1] ?? "")));
+        await ensureMigrated();
+        const result = await route.handler(request, {
+          params,
+          url,
+          log: reqLog,
+          waitUntil: (p) => platform.waitUntil(p),
+        });
+        return toResponse(result);
+      }
+      if (pathMatched) return Response.json({ error: "method_not_allowed" }, { status: 405 });
+      return null;
+    } catch (err) {
+      return errorResponse(err);
+    }
+  }
+
+  const app: ServerApp = {
     definition,
     schedules,
     queueNames: [...queues.keys()],
+    daemons: [...daemonDefs].map(([name, d]) => ({ name, every: d.every })),
+    realtime: definition.realtime ?? null,
+
+    activate: (platform) => ensureActive(platform),
+
+    matchRealtime: (pathname) => matchRealtimePath(definition.realtime, pathname),
+
+    async authorizeRealtime(request, room, platform) {
+      ensureActive(platform);
+      await ensureMigrated();
+      const authorize = definition.realtime?.authorize;
+      if (!authorize) return {};
+      const identity = await authorize(request, room);
+      return identity ? identity : null;
+    },
+
+    async runDaemon(name, platform) {
+      ensureActive(platform);
+      const def = daemonDefs.get(name);
+      if (!def) return;
+      await ensureMigrated();
+      await runDaemonTick(name, def);
+    },
 
     async fetch(request, platform) {
-      const url = new URL(request.url);
-      const requestId = request.headers.get("x-request-id") ?? crypto.randomUUID();
-      const reqLog = log.child({ requestId, method: request.method, path: url.pathname });
-      try {
-        ensureActive(platform);
-        if (mcpHandler && (url.pathname === mcpPath || url.pathname === mcpPath + "/")) {
-          return await mcpHandler(request);
-        }
-        let pathMatched = false;
-        for (const route of routes) {
-          const m = route.regex.exec(url.pathname);
-          if (!m) continue;
-          pathMatched = true;
-          const methodOk =
-            route.method === "*" || route.method === request.method || (route.method === "GET" && request.method === "HEAD");
-          if (!methodOk) continue;
-          const params: Record<string, string> = {};
-          route.keys.forEach((k, i) => (params[k] = decodeURIComponent(m[i + 1] ?? "")));
-          await ensureMigrated();
-          const result = await route.handler(request, {
-            params,
-            url,
-            log: reqLog,
-            waitUntil: (p) => platform.waitUntil(p),
-          });
-          return toResponse(result);
-        }
-        if (pathMatched) return Response.json({ error: "method_not_allowed" }, { status: 405 });
-        return null;
-      } catch (err) {
-        return errorResponse(err);
-      }
+      const response = await handle(request, platform);
+      if (!response || !compress || platform.edgeCompression) return response;
+      return compressResponse(request, response, compress);
     },
 
     async runQueue(queueName, body, attempt, platform) {
@@ -254,4 +322,5 @@ export function defineServer(definition: ServerDefinition): ServerApp {
       return ran;
     },
   };
+  return app;
 }

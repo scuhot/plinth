@@ -20,6 +20,9 @@ import {
   log,
   getEnv,
   HttpError,
+  workflow,
+  daemon,
+  realtime,
   type User,
 } from "plinthjs";
 
@@ -40,6 +43,10 @@ interface Note {
 }
 
 const summarize = queue<{ noteId: number }>("summarize");
+const reminder = workflow<{ noteId: number; userId: string; minutes: number }>("reminder");
+
+/** Tell the user's open tabs that their notes changed. */
+const notify = (userId: string, event: Record<string, unknown>) => realtime.publish(`user-${userId}`, event);
 
 async function sessionCookie(session: { token: string; expiresAt: number }, request: Request) {
   return auth.cookie(session, { secure: new URL(request.url).protocol === "https:" });
@@ -56,6 +63,7 @@ async function createNote(userId: string, title: string, body: string): Promise<
     sql`INSERT INTO notes (user_id, title, body, created_at) VALUES (${userId}, ${title}, ${body}, ${new Date().toISOString()}) RETURNING *`,
   );
   await summarize.send({ noteId: note!.id });
+  await notify(userId, { type: "notes-changed" });
   return note!;
 }
 
@@ -134,8 +142,28 @@ export default defineServer({
       const note = await ownNote(user, Number(params.id));
       if (note.attachment) await blob.delete(note.attachment);
       await db.run(sql`DELETE FROM notes WHERE id = ${note.id}`);
+      await notify(user.id, { type: "notes-changed" });
       return null;
     },
+
+    // --- reminders (durable workflow) --------------------------------------
+    "POST /api/notes/:id/remind": async (request, { params }) => {
+      const user = await auth.requireUser(request);
+      const note = await ownNote(user, Number(params.id));
+      const { minutes } = (await request.json()) as { minutes: number };
+      if (!(minutes > 0 && minutes <= 60 * 24 * 30)) throw new HttpError(400, "minutes must be between 1 and 43200");
+      const id = await reminder.start({ noteId: note.id, userId: user.id, minutes }, { id: `reminder-${note.id}` });
+      return { reminderId: id };
+    },
+    "DELETE /api/notes/:id/remind": async (request, { params }) => {
+      const user = await auth.requireUser(request);
+      const note = await ownNote(user, Number(params.id));
+      await reminder.sendEvent(`reminder-${note.id}`, "cancel");
+      return null;
+    },
+
+    // --- stats (daemon) ------------------------------------------------------
+    "GET /api/stats": async () => (await daemon("stats").status())?.state ?? null,
 
     // --- attachments (blob) ----------------------------------------------
     "PUT /api/notes/:id/attachment": async (request, { params }) => {
@@ -184,12 +212,51 @@ export default defineServer({
           summary = note.body.slice(0, 140);
         }
         await db.run(sql`UPDATE notes SET summary = ${summary} WHERE id = ${noteId}`);
+        await notify(note.user_id, { type: "notes-changed" });
         if (config.WEBHOOK_URL && config.WEBHOOK_SECRET) {
           await webhooks.send(config.WEBHOOK_URL, { type: "note.summarized", noteId, summary }, { secret: config.WEBHOOK_SECRET });
         }
         log.info("note summarized", { noteId });
       },
     },
+  },
+
+  workflows: {
+    // Waits `minutes` (or until cancelled), then pings the user's open tabs.
+    reminder: async ({ noteId, userId, minutes }, step) => {
+      const cancelled = await step.waitForEvent("cancel", { timeout: minutes * 60 });
+      if (cancelled !== null) return "cancelled";
+      const title = await step.do("load-note", async () => {
+        const note = await db.first<{ title: string }>(sql`SELECT title FROM notes WHERE id = ${noteId}`);
+        return note?.title ?? null;
+      });
+      if (title === null) return "note-deleted";
+      await step.do("notify", () => notify(userId, { type: "reminder", noteId, title }));
+      return "sent";
+    },
+  },
+
+  daemons: {
+    // Keeps live counters fresh every 30 seconds for GET /api/stats.
+    stats: {
+      every: 30,
+      async tick() {
+        const row = await db.first<{ notes: number; users: number }>(
+          sql`SELECT (SELECT COUNT(*) FROM notes) AS notes, (SELECT COUNT(*) FROM _plinth_users) AS users`,
+        );
+        return { notes: Number(row?.notes ?? 0), users: Number(row?.users ?? 0), updatedAt: new Date().toISOString() };
+      },
+    },
+  },
+
+  realtime: {
+    // Each user has a private room "user-<id>"; only that signed-in user may join it.
+    async authorize(request, room) {
+      const user = await auth.getUser(request);
+      return user && room === `user-${user.id}` ? { userId: user.id } : null;
+    },
+    // Clients only listen; ignore anything they send.
+    onMessage: () => {},
   },
 
   schedules: {

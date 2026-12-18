@@ -12,3 +12,4 @@ li { border: 1px solid color-mix(in srgb, CanvasText 15%, transparent); border-r
 li small { opacity: 0.65; display: block; margin-top: 0.35rem; }
 .row { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
 .error { color: #d33; }
+.banner { padding: 0.6rem 0.8rem; border-radius: 8px; background: color-mix(in srgb, CanvasText 10%, transparent); }

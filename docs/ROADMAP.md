@@ -2,21 +2,23 @@
 
 The full set of primitives from the project brief, by phase.
 
-## 0.1 (this release)
+## 0.1 (done)
 
 Database, KV, Blob, Queue, Schedule, Env, Logs, Rate Limit, Auth, AI Gateway,
 MCP Server, Webhooks. Adapters: Node, Cloudflare.
 
-## 0.2: durable execution and long-lived work
+## 0.2 (done)
 
-These need a per-platform degradation policy, because platforms differ most here.
+| Primitive | Node | Cloudflare |
+| --- | --- | --- |
+| Workflow | Step journal in SQLite, resumed through the queue | Step journal in D1, resumed through Cloudflare Queues |
+| Daemon | In-process timer | Durable Object alarms |
+| Realtime | WebSocket server (`ws`) | Durable Objects with WebSocket Hibernation |
+| Compress | gzip | At the edge |
 
-| Primitive | Node | Cloudflare | Notes |
-| --- | --- | --- | --- |
-| Workflow | SQLite step journal | Cloudflare Workflows | Durable steps, sleeps, retries |
-| Daemon | Long-running process | Durable Object with alarms | Persistent connections |
-| Realtime | WebSocket server | Durable Object WebSockets (hibernation) | Rooms, presence |
-| Compress | gzip/br middleware | Automatic at the edge | Mostly a no-op on Cloudflare |
+Workflows use one portable engine rather than Cloudflare Workflows, so instances,
+retries and events behave the same on every adapter and can move between them.
+A native Cloudflare Workflows backend may be offered later as an option.
 
 ## 0.3: more adapters
 

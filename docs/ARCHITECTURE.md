@@ -70,7 +70,32 @@ Design choices that keep behavior identical across adapters:
 | Blob | Files + JSON metadata sidecars | R2 with HTTP and custom metadata |
 | Queue | SQLite jobs table, polling worker, backoff, `dead_jobs` | Cloudflare Queues, `retry({ delaySeconds })` |
 | Schedule | Minute ticker | Cron Triggers via `scheduled()` |
+| Daemon | 250 ms ticker, no overlap per daemon | One Durable Object per daemon, alarm loop |
+| Realtime | `ws` server on the same HTTP port | One Durable Object per room, WebSocket Hibernation |
+| Compress | gzip in the router and the static file server | Skipped (the edge compresses) |
 | Static assets | Built-in file server with SPA fallback | Workers Static Assets (`ASSETS` binding) |
+
+### Workflows
+
+A workflow instance is a row in `_plinth_workflows`; each step's state is a row in
+`_plinth_workflow_steps`, and delivered events live in `_plinth_workflow_events`.
+Running an instance means taking a lease with one atomic `UPDATE ... RETURNING`
+(so two deliveries never run it at once), replaying the handler, and either finishing
+or suspending. A suspension (sleep, waiting for an event, a step retry) stores a
+fresh resume token and queues a delayed resume carrying it; a delivery whose token
+is stale is dropped, while starts and events always run, so duplicate deliveries
+collapse back into one chain. Delays are capped at 12 hours per message (the
+Cloudflare Queues limit) and longer sleeps simply suspend again.
+
+### Daemons and realtime on Cloudflare
+
+The generated Worker entry exports two Durable Object classes, `PlinthRoom` and
+`PlinthDaemon`, declared in `wrangler.json` with one fixed migration tag so enabling
+either feature later needs no new migration. The Worker authorizes WebSocket
+upgrades itself (so `authorize` can use the database and auth) and forwards accepted
+connections to the room's object with the identity attached. Daemon objects are
+started on the first request each isolate handles and then keep themselves alive
+with alarms; removing a daemon from the app ends its loop.
 
 ## Conformance
 
@@ -79,7 +104,7 @@ and on disk) and against Cloudflare drivers backed by Miniflare's real D1, KV an
 Handler-level tests cover the Cloudflare `queue()` and `scheduled()` entry points, and
 `test/build.test.ts` builds the example app for both adapters through the Vite plugin.
 
-## Known limits (0.1)
+## Known limits (0.2)
 
 - The nested server build does not inherit plugins or aliases from your
   `vite.config.ts`; use relative imports or packages in server code.
@@ -87,3 +112,7 @@ Handler-level tests cover the Cloudflare `queue()` and `scheduled()` entry point
   it safe, but the queue worker is not designed for several competing processes).
 - Webhook signing secrets for outbound deliveries are stored in the queue message.
 - MCP runs in stateless mode: no server-initiated notifications or sessions.
+- Realtime on Node keeps rooms in one process; run a single process (or put a
+  sticky load balancer in front) until a shared backplane is added.
+- Daemons on Cloudflare start on the first request after a deploy. An app that
+  receives no traffic and has no cron trigger will not start its daemons.

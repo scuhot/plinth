@@ -25,5 +25,7 @@ describe.skipIf(!existsSync(join(import.meta.dirname, "..", "dist", "vite", "ind
     expect(wrangler.d1_databases[0].binding).toBe("PLINTH_DB");
     expect(wrangler.queues.consumers[0].queue).toBe(wrangler.queues.producers[0].queue);
     expect(wrangler.triggers.crons).toEqual(["0 * * * *"]);
+    expect(wrangler.durable_objects.bindings.map((b: any) => b.class_name)).toEqual(["PlinthRoom", "PlinthDaemon"]);
+    expect(worker).toMatch(/export\s*\{[^}]*PlinthRoom/);
   }, 120_000);
 });

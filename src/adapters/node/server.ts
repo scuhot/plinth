@@ -1,10 +1,12 @@
 import { createServer, type Server } from "node:http";
 import { createReadStream, existsSync, statSync } from "node:fs";
+import { createGzip } from "node:zlib";
 import { extname, join, normalize, resolve } from "node:path";
 import type { ServerApp } from "../../runtime/app.js";
 import { createNodePlatform, startBackground, type NodePlatform } from "./platform.js";
 import { toWebRequest, sendWebResponse } from "./http.js";
 import { log } from "../../primitives/log.js";
+import { isCompressible } from "../../primitives/compress.js";
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -67,7 +69,15 @@ export function serve(options: ServeOptions): { server: Server; platform: NodePl
           res.setHeader("content-type", MIME[extname(file)] ?? "application/octet-stream");
           if (pathname.startsWith("/assets/")) res.setHeader("cache-control", "public, max-age=31536000, immutable");
           if (req.method === "HEAD") return res.end();
-          createReadStream(file).pipe(res);
+          const type = MIME[extname(file)] ?? "";
+          const gzip = /\bgzip\b/.test(String(req.headers["accept-encoding"] ?? "")) && isCompressible(type) && statSync(file).size >= 1024;
+          if (gzip) {
+            res.setHeader("content-encoding", "gzip");
+            res.setHeader("vary", "Accept-Encoding");
+            createReadStream(file).pipe(createGzip()).pipe(res);
+          } else {
+            createReadStream(file).pipe(res);
+          }
           return;
         }
       }
@@ -81,17 +91,30 @@ export function serve(options: ServeOptions): { server: Server; platform: NodePl
     }
   });
 
+  server.on("upgrade", (req, socket, head) => {
+    platform.realtimeHub
+      .handleUpgrade(req, socket, head, () => options.app, platform)
+      .then((handled) => {
+        if (!handled) socket.destroy();
+      })
+      .catch(() => socket.destroy());
+  });
+
   const port = options.port ?? Number(process.env.PORT ?? 3000);
   const host = options.host ?? process.env.HOST ?? "0.0.0.0";
   server.listen(port, host, () => log.info("plinth server listening", { url: `http://${host}:${port}`, adapter: "node" }));
 
-  const close = async () => {
-    stop();
-    await new Promise<void>((r) => server.close(() => r()));
-    platform.close();
+  let closing: Promise<void> | null = null;
+  const onSignal = () => void close().then(() => process.exit(0));
+  const close = () => {
+    closing ??= (async () => {
+      for (const sig of ["SIGINT", "SIGTERM"] as const) process.off(sig, onSignal);
+      await stop();
+      await new Promise<void>((r) => server.close(() => r()));
+      platform.close();
+    })();
+    return closing;
   };
-  for (const sig of ["SIGINT", "SIGTERM"] as const) {
-    process.once(sig, () => void close().then(() => process.exit(0)));
-  }
+  for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, onSignal);
   return { server, platform, close };
 }

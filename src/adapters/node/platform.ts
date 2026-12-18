@@ -14,6 +14,7 @@ import type {
 import type { ServerApp } from "../../runtime/app.js";
 import { retryDelaySeconds } from "../../primitives/queue.js";
 import { log } from "../../primitives/log.js";
+import { NodeRealtimeHub } from "./realtime.js";
 
 function open(file: string): DatabaseSync {
   if (file !== ":memory:") mkdirSync(dirname(file), { recursive: true });
@@ -219,6 +220,7 @@ export interface NodePlatformOptions {
 
 export interface NodePlatform extends Platform {
   queue: NodeQueue;
+  realtimeHub: NodeRealtimeHub;
   close(): void;
 }
 
@@ -230,8 +232,12 @@ export function createNodePlatform(options: NodePlatformOptions = {}): NodePlatf
   const kvDb = open(memory ? ":memory:" : join(dir, "kv.sqlite"));
   const queueDb = open(memory ? ":memory:" : join(dir, "queue.sqlite"));
   const pending = new Set<Promise<unknown>>();
+  const realtimeHub = new NodeRealtimeHub();
+  let closed = false;
   return {
     name: "node",
+    realtimeHub,
+    realtime: realtimeHub.driver(),
     db: sqliteDb(appDb),
     kv: sqliteKv(kvDb),
     blob: fsBlob(blobRoot),
@@ -242,6 +248,9 @@ export function createNodePlatform(options: NodePlatformOptions = {}): NodePlatf
       pending.add(p);
     },
     close() {
+      if (closed) return;
+      closed = true;
+      realtimeHub.close();
       appDb.close();
       kvDb.close();
       queueDb.close();
@@ -259,15 +268,21 @@ export function startBackground(
   platform: NodePlatform,
   getApp: () => Promise<ServerApp | null> | ServerApp | null,
   options: { queueIntervalMs?: number } = {},
-): () => void {
+): () => Promise<void> {
   let stopped = false;
   let busy = false;
+  const inflight = new Set<Promise<unknown>>();
+  const track = <T>(p: Promise<T>): Promise<T> => {
+    inflight.add(p);
+    p.finally(() => inflight.delete(p)).catch(() => {});
+    return p;
+  };
   const queueTimer = setInterval(async () => {
     if (busy || stopped) return;
     busy = true;
     try {
       const app = await getApp();
-      if (app) while ((await platform.queue.drain(app, platform)) > 0 && !stopped);
+      if (app) while (!stopped && (await track(platform.queue.drain(app, platform))) > 0);
     } catch (err) {
       log.error("queue worker error", { error: err });
     } finally {
@@ -282,17 +297,46 @@ export function startBackground(
     lastMinute = minute;
     try {
       const app = await getApp();
-      if (app?.schedules.length) await app.runSchedules(platform, { when: new Date(minute * 60_000) });
+      if (app?.schedules.length) await track(app.runSchedules(platform, { when: new Date(minute * 60_000) }));
     } catch (err) {
       log.error("scheduler error", { error: err });
     }
   }, 1000);
 
+  // Daemons: each runs every `every` seconds, never overlapping with itself.
+  const nextRun = new Map<string, number>();
+  const running = new Set<string>();
+  const daemonTimer = setInterval(async () => {
+    if (stopped) return;
+    let app: ServerApp | null;
+    try {
+      app = await getApp();
+    } catch {
+      return;
+    }
+    if (!app) return;
+    const now = Date.now();
+    for (const d of app.daemons) {
+      if (stopped) break;
+      const due = nextRun.get(d.name) ?? now;
+      if (now < due || running.has(d.name)) continue;
+      nextRun.set(d.name, now + d.every * 1000);
+      running.add(d.name);
+      track(app.runDaemon(d.name, platform))
+        .catch((err) => log.error("daemon error", { daemon: d.name, error: err }))
+        .finally(() => running.delete(d.name));
+    }
+  }, 250);
+
   queueTimer.unref?.();
   cronTimer.unref?.();
-  return () => {
+  daemonTimer.unref?.();
+  /** Stops the loops and resolves once in-flight work has finished. */
+  return async () => {
     stopped = true;
     clearInterval(queueTimer);
     clearInterval(cronTimer);
+    clearInterval(daemonTimer);
+    await Promise.allSettled([...inflight]);
   };
 }

@@ -132,7 +132,7 @@ describe("queue + schedule (node driver)", () => {
     });
     client = createTestClient(app);
     await client.fetch("/enqueue", { method: "POST" });
-    await client.drainQueues();
+    await client.drainQueues({ ignoreDelay: true });
     expect(seen.filter((s) => s.n === 1)).toEqual([{ n: 1, attempt: 1 }]);
     expect(seen.filter((s) => s.n === 2).map((s) => s.attempt)).toEqual([1, 2, 3]);
     expect(client.platform.queue.pending()).toBe(0);
@@ -154,7 +154,7 @@ describe("queue + schedule (node driver)", () => {
     client = createTestClient(app);
     await app.fetch(new Request("http://x/"), client.platform); // activate platform
     await queue("bad").send({});
-    await client.drainQueues();
+    await client.drainQueues({ ignoreDelay: true });
     expect(calls).toBe(2);
     expect(client.platform.queue.pending()).toBe(0);
   });
@@ -245,7 +245,7 @@ describe("webhooks", () => {
     });
     client = createTestClient(app);
     await client.fetch("/emit", { method: "POST" });
-    await client.drainQueues();
+    await client.drainQueues({ ignoreDelay: true });
     server.close();
     expect(received).toHaveLength(2);
     expect(await webhooks.verify(received[1]!, secret)).toEqual({ hello: "world" });

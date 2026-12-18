@@ -20,14 +20,19 @@ Workflows use one portable engine rather than Cloudflare Workflows, so instances
 retries and events behave the same on every adapter and can move between them.
 A native Cloudflare Workflows backend may be offered later as an option.
 
-## 0.3: more adapters
+## 0.3 (done)
 
-- **Vercel**: Functions + Vercel Queues/Cron; database and KV through Turso/libSQL or Upstash.
-- **AWS**: Lambda + SQS + EventBridge Scheduler + S3; database through libSQL or Aurora (SQLite dialect needs a translation layer).
-- **Bun / Deno**: reuse the Node drivers with native SQLite.
+- **Bun**: the Node bundle runs on Bun through `node:sqlite`.
+- **Vercel**: Build Output API v3, libSQL/Turso, S3-compatible blob, QStash, Vercel Cron.
+- **AWS Lambda**: Function URL, libSQL/Turso, S3, SQS, EventBridge, generated SAM template.
+- Fetch-based drivers (`plinthjs/drivers`) shared by serverless adapters.
+- Build-time capability check: an unsupported primitive fails the build with a clear message.
 
-Each adapter declares a capability matrix; using a primitive the target cannot
-support fails at build time with a clear message instead of at runtime.
+## Later adapters
+
+- **Deno / Deno Deploy**: Deno KV, native SQLite.
+- **Netlify**: Functions + Blobs + Scheduled Functions.
+- Realtime on serverless targets through a hosted pub/sub (for example Ably or Pusher) as an optional driver.
 
 ## 0.4: agent and integration primitives
 

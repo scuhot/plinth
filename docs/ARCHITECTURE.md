@@ -63,6 +63,15 @@ Design choices that keep behavior identical across adapters:
 
 ### 4. Adapters (`src/adapters`)
 
+Node, Bun and Cloudflare have native drivers. Vercel and AWS Lambda share the
+fetch-based drivers in `src/drivers` (libSQL over HTTP, KV as a table in that
+database, S3 with SigV4 via WebCrypto, and SQS or QStash queues). Push-style queues
+use a small envelope (`{ queue, body, attempt, notBefore }`) so Plinth manages
+retries, backoff and delays longer than the service allows the same way everywhere.
+`src/adapters/capabilities.ts` lists what each adapter can run; the Vite plugin loads
+the app at build time and refuses to build an unsupported combination.
+
+
 | Driver | Node | Cloudflare |
 | --- | --- | --- |
 | Database | `node:sqlite`, WAL, transactions for batch | D1, `batch()` is atomic |

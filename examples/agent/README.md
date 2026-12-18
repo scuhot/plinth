@@ -38,6 +38,7 @@ Without an AI key, summaries fall back to an excerpt of the note.
 
 ```bash
 npm run build:node && npm start                 # Node: http://localhost:3000
+npm run build:bun && npm run start:bun          # Bun
 npm run build:cloudflare                        # Cloudflare: dist/worker + dist/wrangler.json
 npx wrangler deploy -c dist/wrangler.json       # D1, KV, R2 and the queue are provisioned on first deploy
 npx wrangler secret put MCP_TOKEN -c dist/wrangler.json
@@ -48,3 +49,7 @@ npx wrangler secret put MCP_TOKEN -c dist/wrangler.json
 Sign up in the app, set `MCP_OWNER_EMAIL` to that email and `MCP_TOKEN` to a secret,
 then point your MCP client at `https://<your-host>/mcp` with
 `Authorization: Bearer <MCP_TOKEN>`.
+
+This example uses realtime rooms and a daemon, so it targets Node, Bun and
+Cloudflare. Building it for Vercel or AWS stops with a message explaining why; the
+app in `test/fixtures/basic` shows the serverless-friendly subset.

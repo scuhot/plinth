@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0
+
+- **Adapters**: Bun (the Node bundle on Bun), Vercel (Build Output API v3) and AWS
+  Lambda (Function URL, SQS, EventBridge, generated SAM template).
+- **Drivers** (`plinthjs/drivers`): libSQL / Turso over HTTP, KV stored in the
+  database, S3-compatible blob storage with SigV4, Amazon SQS and Upstash QStash
+  queues with Plinth-managed retries and long delays.
+- **Build-time capability check**: building an app for an adapter that cannot run
+  one of its primitives (realtime or daemons on Vercel / AWS) fails with a clear
+  message; frequent crons on Vercel produce a warning.
+- The conformance suite now also runs against a libSQL server, an S3/SQS-compatible
+  server and the QStash dev server (CI starts them as services).
+
 ## 0.2.0
 
 - **Workflow**: durable workflows with journaled steps (`step.do`), retries with

@@ -5,7 +5,8 @@ server side of your app: database, key-value, blob storage, background queues,
 cron schedules, durable workflows, daemons, realtime WebSocket rooms, typed config,
 structured logs, rate limiting, response compression, auth, an AI gateway, an MCP
 server and signed webhooks. Write it once, then build the same code for
-**Node** or **Cloudflare Workers** by changing one environment variable.
+**Node**, **Bun**, **Cloudflare Workers**, **Vercel** or **AWS Lambda** by changing
+one environment variable.
 
 ```ts
 // server/index.ts
@@ -36,17 +37,22 @@ export default defineServer({
 ```
 
 ```bash
-vite                                # dev: API routes, queues and cron run inside the Vite dev server
-PLINTH_ADAPTER=node vite build      # -> dist/client + dist/server/index.mjs (node dist/server/index.mjs)
-PLINTH_ADAPTER=cloudflare vite build  # -> dist/client + dist/worker + dist/wrangler.json (wrangler deploy -c dist/wrangler.json)
+vite                                  # dev: routes, queues, cron, workflows, daemons and realtime run inside Vite
+PLINTH_ADAPTER=node vite build        # dist/server/index.mjs          -> node dist/server/index.mjs
+PLINTH_ADAPTER=bun vite build         # dist/server/index.mjs          -> bun dist/server/index.mjs
+PLINTH_ADAPTER=cloudflare vite build  # dist/worker + dist/wrangler.json -> wrangler deploy -c dist/wrangler.json
+PLINTH_ADAPTER=vercel vite build      # .vercel/output                  -> vercel deploy --prebuilt
+PLINTH_ADAPTER=aws vite build         # dist/aws + template.yaml        -> sam deploy --guided
 ```
 
-No code changes between the three.
+No code changes between them. If the app uses something a target cannot run (for
+example WebSocket rooms on Vercel), the build stops and says so.
 
 ## Status
 
-`0.2.0`. The sixteen primitives below are implemented and tested on both
-adapters. The rest of the roadmap is in [docs/ROADMAP.md](docs/ROADMAP.md);
+`0.3.0`. Sixteen primitives and five adapters. Every adapter passes the same
+conformance suite against real services (SQLite, Miniflare's D1/KV/R2, a libSQL
+server, an S3/SQS-compatible server and the QStash dev server). The rest of the roadmap is in [docs/ROADMAP.md](docs/ROADMAP.md);
 changes are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Install
@@ -318,21 +324,37 @@ your static assets and SPA.
 
 ## Adapters
 
-### Node
+| | Node | Bun | Cloudflare | Vercel | AWS Lambda |
+| --- | --- | --- | --- | --- | --- |
+| Database | SQLite | SQLite | D1 | libSQL / Turso | libSQL / Turso |
+| KV | SQLite | SQLite | Workers KV | in the database | in the database |
+| Blob | filesystem | filesystem | R2 | any S3-compatible store | S3 |
+| Queue | SQLite queue | SQLite queue | Queues | Upstash QStash | SQS |
+| Schedule | in-process | in-process | Cron Triggers | Vercel Cron | EventBridge |
+| Workflow | yes | yes | yes | yes | yes |
+| Daemon | yes | yes | Durable Objects | no | no |
+| Realtime | yes | yes | Durable Objects | no | no |
+| Compress | gzip | gzip | edge | edge | gzip |
 
-`PLINTH_ADAPTER=node vite build` writes `dist/server/index.mjs`, a single bundled
-file with no runtime dependencies. It serves routes, static assets (with SPA
+The build checks the app against this table and fails with a clear message when
+something is not supported.
+
+### Node and Bun
+
+`PLINTH_ADAPTER=node vite build` (or `bun`) writes `dist/server/index.mjs`, a single
+bundled file with no runtime dependencies. It serves routes, static assets (with SPA
 fallback and gzip) and WebSockets, and runs the queue worker, the scheduler and the
-daemons. State lives in `.plinth/`
-(override with `PLINTH_DATA_DIR`); `PORT` and `HOST` set the listen address. Run one
-process per data directory.
+daemons. State lives in `.plinth/` (override with `PLINTH_DATA_DIR`); `PORT` and
+`HOST` set the listen address. Run one process per data directory. The same bundle
+runs on Bun (tested on Bun 1.4) through its `node:sqlite` support.
 
 ### Cloudflare
 
 `PLINTH_ADAPTER=cloudflare vite build` writes `dist/worker/index.js` and
 `dist/wrangler.json` with the D1, KV, R2, Queue, Durable Object (realtime rooms and
-daemons), assets and cron bindings filled in. Resource IDs are optional: Wrangler provisions missing resources on the first
-`wrangler deploy`. To use existing ones, pass their IDs:
+daemons), assets and cron bindings filled in. Resource IDs are optional: Wrangler
+provisions missing resources on the first `wrangler deploy`. To use existing ones,
+pass their IDs:
 
 ```ts
 plinth({ cloudflare: { name: "my-app", d1DatabaseId: "...", kvNamespaceId: "...", r2BucketName: "...", queueName: "..." } })
@@ -341,6 +363,37 @@ plinth({ cloudflare: { name: "my-app", d1DatabaseId: "...", kvNamespaceId: "..."
 Set secrets with `npx wrangler secret put NAME -c dist/wrangler.json`. Workers KV is
 eventually consistent across regions (Plinth keeps sessions and rate limits in D1 for
 that reason) and its TTLs have a 60-second minimum.
+
+### Vercel
+
+`PLINTH_ADAPTER=vercel vite build` writes `.vercel/output` (Build Output API v3):
+static assets plus one Node.js function. Deploy with `npx vercel deploy --prebuilt`.
+Set these project environment variables:
+
+| Variable | For |
+| --- | --- |
+| `LIBSQL_URL`, `LIBSQL_AUTH_TOKEN` (or `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`) | Database and KV (Turso) |
+| `BLOB_S3_BUCKET`, `BLOB_S3_ENDPOINT`, `BLOB_S3_REGION`, `BLOB_S3_ACCESS_KEY_ID`, `BLOB_S3_SECRET_ACCESS_KEY` | Blob (R2, S3, any S3-compatible store) |
+| `QSTASH_TOKEN`, `QSTASH_CURRENT_SIGNING_KEY`, `QSTASH_NEXT_SIGNING_KEY` | Queue (and workflows), delivered to `/__plinth/queue` |
+| `CRON_SECRET` | Required for schedules; Vercel Cron calls `/__plinth/cron` with it |
+| `PLINTH_PUBLIC_URL` (optional) | Where QStash delivers; defaults to the production URL |
+
+Hobby projects only allow daily cron jobs; the build warns about more frequent ones.
+
+### AWS Lambda
+
+`PLINTH_ADAPTER=aws vite build` writes `dist/aws`: the function bundle, the client
+assets it serves, and a SAM `template.yaml` with an S3 bucket, an SQS queue (wired
+with partial batch failures), one EventBridge schedule per cron and a public
+Function URL. Deploy with `cd dist/aws && sam deploy --guided`; it asks for the
+libSQL / Turso URL and token. S3 and SQS use the function's own IAM role.
+
+### Writing an adapter
+
+An adapter implements the five drivers in `src/runtime/platform.ts` and calls the
+four `ServerApp` entry points. The fetch-based drivers in `plinthjs/drivers`
+(libSQL, KV in a database, S3-compatible blob, SQS, QStash) work on any runtime with
+`fetch` and WebCrypto. A new adapter is done when it passes `test/conformance.ts`.
 
 ## Testing your app
 

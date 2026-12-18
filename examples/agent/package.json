@@ -8,7 +8,9 @@
     "build:node": "PLINTH_ADAPTER=node vite build",
     "build:cloudflare": "PLINTH_ADAPTER=cloudflare vite build",
     "start": "node dist/server/index.mjs",
-    "deploy:cloudflare": "npm run build:cloudflare && wrangler deploy -c dist/wrangler.json"
+    "deploy:cloudflare": "npm run build:cloudflare && wrangler deploy -c dist/wrangler.json",
+    "build:bun": "PLINTH_ADAPTER=bun vite build",
+    "start:bun": "bun dist/server/index.mjs"
   },
   "dependencies": {
     "plinthjs": "file:../.."

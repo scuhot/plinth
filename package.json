@@ -1,6 +1,6 @@
 {
   "name": "plinthjs",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Portable server primitives for Vite apps: one API for database, KV, blob, queues, cron, durable workflows, daemons, realtime rooms, auth, AI gateway, MCP and webhooks, deployable to Node or Cloudflare without code changes.",
   "license": "MIT",
   "author": "scuhot",
@@ -53,6 +53,18 @@
     "./testing": {
       "types": "./dist/testing.d.ts",
       "default": "./dist/testing.js"
+    },
+    "./adapters/vercel": {
+      "types": "./dist/adapters/vercel/index.d.ts",
+      "default": "./dist/adapters/vercel/index.js"
+    },
+    "./adapters/aws": {
+      "types": "./dist/adapters/aws/index.d.ts",
+      "default": "./dist/adapters/aws/index.js"
+    },
+    "./drivers": {
+      "types": "./dist/drivers/index.d.ts",
+      "default": "./dist/drivers/index.js"
     }
   },
   "scripts": {
@@ -75,7 +87,8 @@
     "wrangler": "^4.50.0"
   },
   "workspaces": [
-    "examples/*"
+    "examples/*",
+    "test/fixtures/*"
   ],
   "dependencies": {
     "ws": "^8.23.3"

@@ -1,11 +1,14 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, relative } from "node:path";
 import type { Plugin, ResolvedConfig, ViteDevServer, InlineConfig } from "vite";
 import type { ServerApp } from "../runtime/app.js";
 import { createNodePlatform, startBackground, type NodePlatform } from "../adapters/node/platform.js";
 import { toWebRequest, sendWebResponse } from "../adapters/node/http.js";
 
-export type AdapterName = "node" | "cloudflare";
+import { checkCapabilities, type AdapterName, type AppFeatures } from "../adapters/capabilities.js";
+import { toEventBridgeCron } from "../adapters/aws/index.js";
+
+export type { AdapterName } from "../adapters/capabilities.js";
 
 export interface CloudflareOptions {
   /** Worker name. Default: package name or "plinth-app". */
@@ -34,6 +37,15 @@ export interface PlinthOptions {
   /** Local state directory used by the dev server. Default ".plinth/dev". */
   devDataDir?: string;
   cloudflare?: CloudflareOptions;
+  aws?: AwsOptions;
+}
+
+export interface AwsOptions {
+  /** CloudFormation stack resource prefix / function name. Default: package name. */
+  name?: string;
+  memoryMb?: number;
+  timeoutSeconds?: number;
+  architecture?: "arm64" | "x86_64";
 }
 
 
@@ -53,8 +65,8 @@ export function plinth(options: PlinthOptions = {}): Plugin {
 
     config(userConfig, env) {
       adapter = (process.env.PLINTH_ADAPTER as AdapterName | undefined) ?? options.adapter ?? "node";
-      if (adapter !== "node" && adapter !== "cloudflare") {
-        throw new Error(`[plinth] Unknown adapter "${adapter}". Use "node" or "cloudflare".`);
+      if (!["node", "bun", "cloudflare", "vercel", "aws"].includes(adapter)) {
+        throw new Error(`[plinth] Unknown adapter "${adapter}". Use node, bun, cloudflare, vercel or aws.`);
       }
       // Client assets go to dist/client so the server bundle can sit beside them.
       if (env.command === "build" && !userConfig.build?.ssr && !userConfig.build?.outDir) {
@@ -126,67 +138,138 @@ export function plinth(options: PlinthOptions = {}): Plugin {
       // Only react to the client build; the nested server build below sets build.ssr.
       if (config.command !== "build" || config.build.ssr) return;
       if (!existsSync(entryPath)) return;
-      const { build } = await import("vite");
       const root = config.root;
       const distRoot = resolve(config.build.outDir, "..");
       const clientDir = resolve(config.build.outDir);
-      const isCf = adapter === "cloudflare";
-      const serverOutDir = join(distRoot, isCf ? "worker" : "server");
 
-      const entryCode = isCf
-        ? `import app from ${JSON.stringify(entryPath)};
-import { createWorker } from "plinthjs/adapters/cloudflare";
-const worker = createWorker(app);
-export default worker.handlers;
-export const PlinthRoom = worker.PlinthRoom;
-export const PlinthDaemon = worker.PlinthDaemon;`
-        : `import app from ${JSON.stringify(entryPath)};
-import { serve } from "plinthjs/adapters/node";
-import { fileURLToPath } from "node:url";
-serve({ app, clientDir: fileURLToPath(new URL(${JSON.stringify(relative(serverOutDir, clientDir).split("\\").join("/") + "/")}, import.meta.url)) });`;
-
-      // A real file (not a virtual module) keeps resolution identical to user code.
-      const generatedEntry = join(root, ".plinth", "build", isCf ? "worker-entry.mjs" : "node-entry.mjs");
-      mkdirSync(dirname(generatedEntry), { recursive: true });
-      writeFileSync(generatedEntry, entryCode);
-
-      const inline: InlineConfig = {
-        root,
-        configFile: false,
-        logLevel: config.logLevel,
-        mode: config.mode,
-        resolve: isCf ? { conditions: ["workerd", "worker", "module", "browser", "import", "default"] } : undefined,
-        ssr: isCf
-          ? { target: "webworker", noExternal: true, resolve: { conditions: ["workerd", "worker", "module", "import", "default"] } }
-          : { noExternal: true },
-        build: {
-          ssr: generatedEntry,
-          outDir: serverOutDir,
-          emptyOutDir: true,
-          target: isCf ? "es2022" : "node22",
-          minify: false,
-          sourcemap: true,
-          rollupOptions: {
-            output: { entryFileNames: isCf ? "index.js" : "index.mjs", format: "es", inlineDynamicImports: true },
-            external: isCf ? [/^cloudflare:/] : [/^node:/],
-          },
-        },
-      };
-      await build(inline);
-
-      if (isCf) {
-        const crons = await readSchedules(root, entryPath);
-        writeWranglerConfig(distRoot, clientDir, serverOutDir, crons, options.cloudflare ?? {}, root);
-        config.logger.info(`[plinth] Cloudflare Worker written to ${relative(root, serverOutDir)}; deploy with: npx wrangler deploy -c ${relative(root, join(distRoot, "wrangler.json"))}`);
-      } else {
-        config.logger.info(`[plinth] Node server written to ${relative(root, serverOutDir)}; start with: node ${relative(root, join(serverOutDir, "index.mjs"))}`);
+      // Load the app once to check it against the adapter and read its schedules.
+      const features = await readAppFeatures(root, entryPath);
+      const { errors, warnings } = checkCapabilities(adapter, features);
+      for (const w of warnings) config.logger.warn(`[plinth] ${w}`);
+      if (errors.length) {
+        throw new Error(`[plinth] This app cannot be built for the "${adapter}" adapter:\n  - ${errors.join("\n  - ")}`);
       }
+
+      const target = buildTarget(adapter, root, distRoot, clientDir, entryPath);
+      await bundleServer(root, config, target);
+      await target.finish(features, options);
+      config.logger.info(`[plinth] ${target.done}`);
     },
   };
 }
 
-/** Loads the server entry in a throwaway Vite SSR runtime to read its cron schedules. */
-async function readSchedules(root: string, entryPath: string): Promise<string[]> {
+interface BuildTarget {
+  outDir: string;
+  fileName: string;
+  entryCode: string;
+  webworker: boolean;
+  finish(features: AppFeatures, options: PlinthOptions): Promise<void> | void;
+  done: string;
+}
+
+const rel = (from: string, to: string) => relative(from, to).split("\\").join("/");
+
+function buildTarget(adapter: AdapterName, root: string, distRoot: string, clientDir: string, entryPath: string): BuildTarget {
+  const importApp = `import app from ${JSON.stringify(entryPath)};`;
+  switch (adapter) {
+    case "cloudflare": {
+      const outDir = join(distRoot, "worker");
+      return {
+        outDir,
+        fileName: "index.js",
+        webworker: true,
+        entryCode: `${importApp}
+import { createWorker } from "plinthjs/adapters/cloudflare";
+const worker = createWorker(app);
+export default worker.handlers;
+export const PlinthRoom = worker.PlinthRoom;
+export const PlinthDaemon = worker.PlinthDaemon;`,
+        finish: (features, options) =>
+          writeWranglerConfig(distRoot, clientDir, outDir, features.crons, options.cloudflare ?? {}, root),
+        done: `Cloudflare Worker written to ${rel(root, outDir)}; deploy with: npx wrangler deploy -c ${rel(root, join(distRoot, "wrangler.json"))}`,
+      };
+    }
+    case "vercel": {
+      const output = join(root, ".vercel", "output");
+      const fnDir = join(output, "functions", "__plinth.func");
+      const indexHtml = existsSync(join(clientDir, "index.html")) ? readFileSync(join(clientDir, "index.html"), "utf8") : "";
+      return {
+        outDir: fnDir,
+        fileName: "index.mjs",
+        webworker: false,
+        entryCode: `${importApp}
+import { createVercelHandler } from "plinthjs/adapters/vercel";
+export default createVercelHandler(app, { indexHtml: ${JSON.stringify(indexHtml)} });`,
+        finish: (features) => writeVercelOutput(output, fnDir, clientDir, features.crons),
+        done: `Vercel output written to ${rel(root, output)}; deploy with: npx vercel deploy --prebuilt`,
+      };
+    }
+    case "aws": {
+      const outDir = join(distRoot, "aws");
+      return {
+        outDir,
+        fileName: "index.mjs",
+        webworker: false,
+        entryCode: `${importApp}
+import { createLambdaHandler } from "plinthjs/adapters/aws";
+import { fileURLToPath } from "node:url";
+export const handler = createLambdaHandler(app, { clientDir: fileURLToPath(new URL("./client/", import.meta.url)) });`,
+        finish: (features, options) => writeAwsOutput(outDir, clientDir, features.crons, options.aws ?? {}, root),
+        done: `Lambda package written to ${rel(root, outDir)}; deploy with: cd ${rel(root, outDir)} && sam deploy --guided`,
+      };
+    }
+    default: {
+      const outDir = join(distRoot, "server");
+      const runtime = adapter === "bun" ? "bun" : "node";
+      return {
+        outDir,
+        fileName: "index.mjs",
+        webworker: false,
+        entryCode: `${importApp}
+import { serve } from "plinthjs/adapters/node";
+import { fileURLToPath } from "node:url";
+serve({ app, clientDir: fileURLToPath(new URL(${JSON.stringify(rel(outDir, clientDir) + "/")}, import.meta.url)) });`,
+        finish: () => {},
+        done: `${runtime === "bun" ? "Bun" : "Node"} server written to ${rel(root, outDir)}; start with: ${runtime} ${rel(root, join(outDir, "index.mjs"))}`,
+      };
+    }
+  }
+}
+
+async function bundleServer(root: string, config: ResolvedConfig, target: BuildTarget): Promise<void> {
+  const { build } = await import("vite");
+  // A real file (not a virtual module) keeps resolution identical to user code.
+  const generatedEntry = join(root, ".plinth", "build", `entry-${target.fileName}`.replace(/\.js$/, ".mjs"));
+  mkdirSync(dirname(generatedEntry), { recursive: true });
+  writeFileSync(generatedEntry, target.entryCode);
+  const ww = target.webworker;
+  const inline: InlineConfig = {
+    root,
+    configFile: false,
+    logLevel: config.logLevel,
+    mode: config.mode,
+    resolve: ww ? { conditions: ["workerd", "worker", "module", "browser", "import", "default"] } : undefined,
+    ssr: ww
+      ? { target: "webworker", noExternal: true, resolve: { conditions: ["workerd", "worker", "module", "import", "default"] } }
+      : { noExternal: true },
+    build: {
+      ssr: generatedEntry,
+      outDir: target.outDir,
+      emptyOutDir: true,
+      target: ww ? "es2022" : "node22",
+      minify: false,
+      sourcemap: true,
+      rollupOptions: {
+        output: { entryFileNames: target.fileName, format: "es", inlineDynamicImports: true },
+        external: ww ? [/^cloudflare:/] : [/^node:/, "bufferutil", "utf-8-validate"],
+      },
+    },
+  };
+  await build(inline);
+}
+
+/** Loads the server entry in a throwaway Vite SSR runtime to read what it uses. */
+async function readAppFeatures(root: string, entryPath: string): Promise<AppFeatures> {
   const { createServer } = await import("vite");
   const server = await createServer({
     root,
@@ -198,7 +281,11 @@ async function readSchedules(root: string, entryPath: string): Promise<string[]>
   try {
     const mod = await server.ssrLoadModule(entryPath);
     const app = mod.default as ServerApp;
-    return [...new Set(app.schedules.map((s) => s.def.cron.trim()))];
+    return {
+      crons: [...new Set(app.schedules.map((s) => s.def.cron.trim()))],
+      realtime: app.realtime !== null,
+      daemons: app.daemons.map((d) => d.name),
+    };
   } finally {
     await server.close();
   }
@@ -265,3 +352,119 @@ function writeWranglerConfig(
 }
 
 export default plinth;
+
+function packageName(root: string): string {
+  try {
+    return JSON.parse(readFileSync(join(root, "package.json"), "utf8")).name ?? "plinth-app";
+  } catch {
+    return "plinth-app";
+  }
+}
+
+function writeVercelOutput(output: string, fnDir: string, clientDir: string, crons: string[]): void {
+  const staticDir = join(output, "static");
+  rmSync(staticDir, { recursive: true, force: true });
+  cpSync(clientDir, staticDir, { recursive: true });
+  writeFileSync(join(fnDir, "package.json"), JSON.stringify({ type: "module" }) + "\n");
+  writeFileSync(
+    join(fnDir, ".vc-config.json"),
+    JSON.stringify({ runtime: "nodejs22.x", handler: "index.mjs", launcherType: "Nodejs", shouldAddHelpers: false, supportsResponseStreaming: true }, null, 2) + "\n",
+  );
+  const config = {
+    version: 3,
+    routes: [
+      { src: "^/assets/(.*)$", headers: { "cache-control": "public, max-age=31536000, immutable" }, continue: true },
+      { handle: "filesystem" },
+      { src: "^/.*$", dest: "/__plinth" },
+    ],
+    ...(crons.length
+      ? { crons: crons.map((schedule) => ({ path: `/__plinth/cron?schedule=${encodeURIComponent(schedule)}`, schedule })) }
+      : {}),
+  };
+  writeFileSync(join(output, "config.json"), JSON.stringify(config, null, 2) + "\n");
+}
+
+function writeAwsOutput(outDir: string, clientDir: string, crons: string[], aws: AwsOptions, root: string): void {
+  cpSync(clientDir, join(outDir, "client"), { recursive: true });
+  writeFileSync(join(outDir, "package.json"), JSON.stringify({ type: "module" }) + "\n");
+  const name = slug(aws.name ?? packageName(root));
+  const fn = name.replace(/(^|-)([a-z0-9])/g, (_m, _d, c: string) => c.toUpperCase()).replace(/[^A-Za-z0-9]/g, "") || "Plinth";
+  const schedules = crons
+    .map(
+      (c, i) => `        Schedule${i + 1}:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: "${toEventBridgeCron(c)}"
+            ScheduleExpressionTimezone: UTC
+            Input: '${JSON.stringify({ plinthCron: c })}'`,
+    )
+    .join("\n");
+  const template = `# Generated by Plinth. Deploy with: sam deploy --guided
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: ${name} (Plinth app)
+
+Parameters:
+  LibsqlUrl:
+    Type: String
+    Description: libSQL / Turso database URL (libsql://...)
+  LibsqlAuthToken:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: libSQL / Turso auth token
+
+Resources:
+  ${fn}Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  ${fn}Queue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: ${Math.max(180, (aws.timeoutSeconds ?? 30) * 6)}
+      MessageRetentionPeriod: 1209600
+
+  ${fn}Function:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: index.handler
+      Runtime: nodejs22.x
+      Architectures: [${aws.architecture ?? "arm64"}]
+      MemorySize: ${aws.memoryMb ?? 512}
+      Timeout: ${aws.timeoutSeconds ?? 30}
+      FunctionUrlConfig:
+        AuthType: NONE
+      Environment:
+        Variables:
+          LIBSQL_URL: !Ref LibsqlUrl
+          LIBSQL_AUTH_TOKEN: !Ref LibsqlAuthToken
+          PLINTH_BUCKET: !Ref ${fn}Bucket
+          PLINTH_QUEUE_URL: !Ref ${fn}Queue
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref ${fn}Bucket
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt ${fn}Queue.QueueName
+      Events:
+        Jobs:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ${fn}Queue.Arn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+${schedules}
+
+Outputs:
+  Url:
+    Description: Public URL of the app
+    Value: !GetAtt ${fn}FunctionUrl.FunctionUrl
+`;
+  writeFileSync(join(outDir, "template.yaml"), template);
+}

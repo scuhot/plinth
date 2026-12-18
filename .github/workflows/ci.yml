@@ -8,6 +8,19 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    services:
+      # libSQL server for the Vercel / AWS database driver tests.
+      libsql:
+        image: ghcr.io/tursodatabase/libsql-server:latest
+        ports: ["8081:8080"]
+      # S3 + SQS compatible endpoint for the blob and queue driver tests.
+      moto:
+        image: motoserver/moto:latest
+        ports: ["5055:5000"]
+    env:
+      PLINTH_TEST_LIBSQL_URL: http://127.0.0.1:8081
+      PLINTH_TEST_AWS_ENDPOINT: http://127.0.0.1:5055
+      PLINTH_TEST_QSTASH_URL: http://127.0.0.1:8082
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -15,6 +28,10 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Start QStash dev server
+        run: |
+          npx --yes @upstash/qstash-cli@2 dev -port 8082 > qstash.log 2>&1 &
+          for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:8082 && break; sleep 1; done
       - run: npm run build
       - run: npm run typecheck
       - run: npm test

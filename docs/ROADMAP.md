@@ -34,10 +34,22 @@ A native Cloudflare Workflows backend may be offered later as an option.
 - **Netlify**: Functions + Blobs + Scheduled Functions.
 - Realtime on serverless targets through a hosted pub/sub (for example Ably or Pusher) as an optional driver.
 
-## 0.4: agent and integration primitives
+## 0.4 (done): agent and integration primitives
 
-Sandbox, Shell, Browser, Content/Source, Choices, Workspace, UI, Forge.
+| Primitive | Implementation (every adapter unless noted) |
+| --- | --- |
+| Workspace | File tree on Blob, index in the Database |
+| Shell | Virtual shell over a Workspace; `shell.host()` with an allowlist on Node and Bun |
+| Sandbox | QuickJS in WebAssembly, fresh instance per run, time and memory limits |
+| Browser | Chrome DevTools Protocol over WebSocket to any CDP endpoint |
+| Content / Source | HTML to Markdown; FTS5 full-text search |
+| Choices | List / question parsing; classification through the AI gateway |
+| UI | Validated JSON blocks, safe HTML renderer, browser client, server actions |
+| Forge | OAuth sign-in for GitHub, GitLab, Gitea / Forgejo, Bitbucket; encrypted tokens |
 
-## 0.5: application primitives
+Possible later: remote sandbox drivers (containers, Python), the Cloudflare Browser
+Rendering binding, vector search for Sources.
+
+## 0.5: application primitives (next)
 
 Channels, Email, Forms, Comments, Sync, Device, i18n.

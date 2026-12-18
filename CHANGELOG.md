@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.0
+
+- **Workspace**: persistent file trees (`workspace(id)`) on Blob + Database, with
+  listing, globbing, copy, move and path-escape protection.
+- **Shell**: a virtual shell over a Workspace (pipes, redirects, globs, 26 commands)
+  that runs everywhere, and `shell.host()` for allowlisted real processes on Node and
+  Bun. The build fails if `shell.host()` is enabled for Cloudflare, Vercel or AWS.
+- **Sandbox**: `sandbox.run()` executes untrusted JavaScript in QuickJS/WebAssembly
+  with time and memory limits, JSON input, read-only files and async host tools. The
+  engine ships beside every bundle (a wasm module import on Cloudflare).
+- **Browser**: `browser.connect()` / `browser.read()` drive any Chrome DevTools
+  Protocol endpoint (local Chrome, Browserless, Browserbase, Steel ...).
+- **Content / Source**: `content.fetch/parse` (HTML, Markdown, text, JSON to clean
+  Markdown) and `source(name)` collections with FTS5 ranked search.
+- **Choices**: `choices.parse` (no model), `choices.pick` (validated classification
+  through the AI gateway) and `choices.generate`.
+- **UI**: validated UI blocks, `ui.toHtml`, `plinthjs/ui/client`, and server actions
+  at `/__plinth/ui/actions/:name`.
+- **Forge**: GitHub, GitLab, Gitea / Forgejo and Bitbucket sign-in with state + PKCE,
+  account linking, AES-GCM encrypted tokens and `forge.client()` API access.
+- `auth.createSession(userId)` and `auth.getUserById(id)`.
+- CI also runs the browser tests against headless Chrome.
+
 ## 0.3.0
 
 - **Adapters**: Bun (the Node bundle on Bun), Vercel (Build Output API v3) and AWS

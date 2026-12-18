@@ -1,5 +1,5 @@
 /**
- * Example: a small "agent notebook" that uses every MVP primitive.
+ * Example: a small "agent notebook" that uses every primitive.
  * The same file runs under `vite dev`, on Node (`npm run build:node`) and on
  * Cloudflare Workers (`npm run build:cloudflare`) without changes.
  */
@@ -23,7 +23,17 @@ import {
   workflow,
   daemon,
   realtime,
+  workspace,
+  shell,
+  sandbox,
+  content,
+  source,
+  browser,
+  choices,
+  ui,
+  forge,
   type User,
+  type UiNode,
 } from "plinthjs";
 
 const config = defineEnv({
@@ -184,6 +194,79 @@ export default defineServer({
       return file.toResponse();
     },
 
+    // --- Agent tools: workspace, shell, sandbox ----------------------------
+    // Each user gets a persistent file tree. Notes can be exported into it, and
+    // agents (or the user) work on it with a virtual shell or sandboxed code.
+    "POST /api/workspace/export": async (request) => {
+      const user = await auth.requireUser(request);
+      const ws = workspace(`user-${user.id}`);
+      const notes = await db.query<Note>(sql`SELECT * FROM notes WHERE user_id = ${user.id} ORDER BY id`);
+      for (const n of notes) await ws.write(`notes/${n.id}.md`, `# ${n.title}\n\n${n.body}\n`);
+      return { files: notes.length };
+    },
+    "GET /api/workspace": async (request) => {
+      const user = await auth.requireUser(request);
+      return workspace(`user-${user.id}`).list("", { recursive: true });
+    },
+    "POST /api/shell": async (request) => {
+      const user = await auth.requireUser(request);
+      const { command } = (await request.json()) as { command: string };
+      return shell({ workspace: `user-${user.id}` }).exec(command);
+    },
+    "POST /api/sandbox": async (request) => {
+      const user = await auth.requireUser(request);
+      const limit = await rateLimit({ key: `sandbox:${user.id}`, limit: 30, window: 60 });
+      if (!limit.ok) return tooManyRequests(limit);
+      const { code } = (await request.json()) as { code: string };
+      const ws = workspace(`user-${user.id}`);
+      // The code sees the user's workspace files read-only and can search notes through a tool.
+      return sandbox.run(code, {
+        module: true,
+        timeoutMs: 2000,
+        files: await ws.files({ maxBytes: 200_000 }),
+        tools: {
+          searchNotes: async (q: string) =>
+            db.query(sql`SELECT id, title FROM notes WHERE user_id = ${user.id} AND (title LIKE ${"%" + q + "%"} OR body LIKE ${"%" + q + "%"}) LIMIT 10`),
+        },
+      });
+    },
+
+    // --- Content, sources and browser -------------------------------------
+    "POST /api/library": async (request) => {
+      await auth.requireUser(request);
+      const { url } = (await request.json()) as { url: string };
+      const doc = await source("library").ingest(url);
+      return { id: doc.id, title: doc.title };
+    },
+    "GET /api/library/search": async (request, { url }) => {
+      await auth.requireUser(request);
+      return source("library").search(url.searchParams.get("q") ?? "");
+    },
+    "GET /api/read": async (request, { url }) => {
+      await auth.requireUser(request);
+      const target = url.searchParams.get("url") ?? "";
+      // A real browser when one is configured (renders JavaScript), plain fetch otherwise.
+      const page = getEnv("BROWSER_CDP_URL") ? await browser.read(target) : await content.fetch(target);
+      return { title: page.title, markdown: page.markdown.slice(0, 20_000) };
+    },
+
+    // --- Choices and UI -----------------------------------------------------
+    // Turns an assistant message into buttons. Picking one is a UI action.
+    "POST /api/choices": async (request) => {
+      await auth.requireUser(request);
+      const { text } = (await request.json()) as { text: string };
+      const parsed = choices.parse(text);
+      return parsed.choices.length ? ui.choices(parsed, "choose") : ui.text("No options found in that text.", "muted");
+    },
+    "GET /api/panel": async (request) => {
+      const user = await auth.requireUser(request);
+      return panel(user);
+    },
+    "GET /api/forge/accounts": async (request) => {
+      const user = await auth.requireUser(request);
+      return { accounts: await forge.accounts(user.id), signIn: forge.signInUrl("github", "/") };
+    },
+
     // --- AI gateway for other agents (OpenAI-compatible) ------------------
     "POST /v1/chat/completions": async (request) => {
       await auth.requireUser(request);
@@ -271,6 +354,31 @@ export default defineServer({
     },
   },
 
+  ui: {
+    actions: {
+      async choose({ choice }: { choice: string }, { request }) {
+        await auth.requireUser(request);
+        return ui.text(`You picked "${choice}".`, "success");
+      },
+      async quickNote(_payload, { request, values }) {
+        const user = await auth.requireUser(request);
+        const title = String(values.title ?? "").trim();
+        if (!title) return [ui.text("A title is required.", "danger"), await panel(user)];
+        await createNote(user.id, title, String(values.body ?? ""));
+        return panel(user);
+      },
+      async clearWorkspace(_payload, { request }) {
+        const user = await auth.requireUser(request);
+        await workspace(`user-${user.id}`).clear();
+        return panel(user);
+      },
+    },
+  },
+
+  // "Sign in with GitHub" (and API access as the user) once GITHUB_CLIENT_ID,
+  // GITHUB_CLIENT_SECRET and PLINTH_SECRET are set.
+  forge: { providers: { github: {} } },
+
   mcp: {
     name: "plinth-agent-notebook",
     version: "0.1.0",
@@ -318,4 +426,25 @@ async function mcpOwner(): Promise<{ id: string }> {
   const row = email ? await db.first<{ id: string }>(sql`SELECT id FROM _plinth_users WHERE email = ${email}`) : null;
   if (!row) throw new Error("Set MCP_OWNER_EMAIL to the email of a signed-up user");
   return row;
+}
+
+/** A small dashboard rendered with UI blocks; its form and button call UI actions. */
+async function panel(user: User): Promise<UiNode> {
+  const [count] = await db.query<{ n: number }>(sql`SELECT COUNT(*) AS n FROM notes WHERE user_id = ${user.id}`);
+  const files = await workspace(`user-${user.id}`).list("", { recursive: true });
+  return ui.card({
+    title: "Agent panel",
+    subtitle: `${count?.n ?? 0} notes, ${files.length} workspace files`,
+    body: [
+      ui.form({
+        action: "quickNote",
+        submitLabel: "Add note",
+        fields: [
+          { name: "title", label: "Title", kind: "text", required: true },
+          { name: "body", label: "Body", kind: "textarea" },
+        ],
+      }),
+    ],
+    actions: files.length ? [ui.button({ label: "Clear workspace", action: "clearWorkspace", style: "danger" })] : [],
+  });
 }

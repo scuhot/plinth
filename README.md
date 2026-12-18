@@ -4,7 +4,9 @@
 server side of your app: database, key-value, blob storage, background queues,
 cron schedules, durable workflows, daemons, realtime WebSocket rooms, typed config,
 structured logs, rate limiting, response compression, auth, an AI gateway, an MCP
-server and signed webhooks. Write it once, then build the same code for
+server and signed webhooks, plus the tools agents need: persistent workspaces, a
+safe shell, a code sandbox, browser automation, content extraction and search,
+structured choices, server-driven UI and Git forge sign-in. Write it once, then build the same code for
 **Node**, **Bun**, **Cloudflare Workers**, **Vercel** or **AWS Lambda** by changing
 one environment variable.
 
@@ -50,7 +52,7 @@ example WebSocket rooms on Vercel), the build stops and says so.
 
 ## Status
 
-`0.3.0`. Sixteen primitives and five adapters. Every adapter passes the same
+`0.4.0`. Twenty-four primitives and five adapters. Every adapter passes the same
 conformance suite against real services (SQLite, Miniflare's D1/KV/R2, a libSQL
 server, an S3/SQS-compatible server and the QStash dev server). The rest of the roadmap is in [docs/ROADMAP.md](docs/ROADMAP.md);
 changes are in [CHANGELOG.md](CHANGELOG.md).
@@ -95,6 +97,14 @@ Then create `server/index.ts` that default-exports `defineServer(...)`.
 | Daemon | `daemons: { name: { every, tick } }`, `daemon(name).status()` | In-process timer | Durable Object alarms |
 | Realtime | `realtime: { authorize, onMessage }`, `realtime.publish/members` | WebSocket server (`ws`) | Durable Objects, WebSocket Hibernation |
 | Compress | `compress: true \| { threshold } \| false` | gzip (`CompressionStream`) | At the edge |
+| Workspace | `workspace(id).write/read/list/glob/move/copy/delete/files` | Built on Blob + Database | Built on R2 + D1 |
+| Shell | `shell({ workspace }).exec("grep -rn x \| head")`, `shell.host().exec(...)` | Virtual shell; real processes with an allowlist | Virtual shell |
+| Sandbox | `sandbox.run(code, { input, files, tools, timeoutMs, memoryMb })` | QuickJS (WebAssembly) | QuickJS (WebAssembly) |
+| Browser | `browser.connect()`, `page.goto/click/type/markdown/screenshot`, `browser.read(url)` | Any CDP endpoint | Any CDP endpoint |
+| Content / Source | `content.fetch/parse`, `source(name).add/ingest/search` | FTS5 in SQLite | FTS5 in D1 |
+| Choices | `choices.parse(text)`, `choices.pick(text, options, { model })`, `choices.generate` | Built on AI gateway | Built on AI gateway |
+| UI | `ui.card/form/button/...`, `ui: { actions }`, `plinthjs/ui/client` | JSON + safe HTML | JSON + safe HTML |
+| Forge | `forge: { providers }`, `forge.client(userId, "github")` | OAuth + encrypted tokens | OAuth + encrypted tokens |
 
 The Database, KV, Blob, Queue and Env drivers (plus Realtime's transport) are
 implemented once per adapter. Everything else is written only against those
@@ -306,6 +316,178 @@ when the client accepts it (static assets too, on Node). Cloudflare compresses a
 edge, so Plinth skips it there. `compress: false` turns it off; `compress: { threshold }`
 changes the size cutoff.
 
+### Workspace
+
+A persistent file tree, usually one per agent, task or user. Contents live in Blob
+storage, with an index in the database for listings and globs.
+
+```ts
+const ws = workspace(`task-${id}`);
+await ws.write("notes/plan.md", "# Plan");
+await ws.list("notes");                  // [{ path: "notes/plan.md", type: "file", size, updatedAt }]
+await ws.glob("**/*.md");
+await ws.move("notes", "archive/notes");
+const files = await ws.files({ glob: "**/*.ts" }); // { path: text }, e.g. for a sandbox
+```
+
+Paths are normalized and can never leave the workspace (`../` is rejected).
+
+### Shell
+
+`shell({ workspace })` is a virtual shell over a Workspace: no process is started, so
+it is safe to hand to a model and runs on every adapter. It supports pipes,
+`&&`, `||`, `;`, `>`, `>>`, `<`, quoting, `$VARS` and globs, and these commands:
+`cat ls pwd cd echo mkdir touch rm cp mv head tail wc grep find sort uniq sed tee
+basename dirname env export true false`.
+
+```ts
+const sh = shell({ workspace: `task-${id}` });
+await sh.exec("grep -rn TODO src | wc -l"); // { stdout, stderr, exitCode }
+```
+
+`shell.host()` runs real processes on Node and Bun, only for the commands you list,
+without `/bin/sh`, with a timeout and an output cap. The build fails if an app that
+enables it targets Cloudflare, Vercel or AWS.
+
+```ts
+defineServer({ shell: { allow: ["git", "node"], cwd: "/srv/agent", timeoutMs: 30_000 } });
+await shell.host().exec("git log --oneline | head -5");
+```
+
+### Sandbox
+
+Runs untrusted JavaScript (for example code a model wrote) in QuickJS compiled to
+WebAssembly, a fresh instance per run. There is no network, filesystem, timers or
+host object unless you pass one in: JSON `input`, read-only `files`, and async
+`tools` the code can call.
+
+```ts
+const r = await sandbox.run("export default (await tools.search(input.q)).length", {
+  module: true,
+  input: { q: "invoice" },
+  tools: { search: (q: string) => source("docs").search(q) },
+  timeoutMs: 2000,
+  memoryMb: 32,
+});
+// { ok: true, value: 3, logs: [], durationMs: 12 } or { ok: false, error: { name: "TimeoutError", ... } }
+```
+
+The engine's `.wasm` file is shipped next to every server bundle (and imported as a
+module on Cloudflare).
+
+### Browser
+
+Drives a headless browser over the Chrome DevTools Protocol, so the same code works
+with a local Chrome in development and a hosted browser (Browserless, Browserbase,
+Steel or any CDP endpoint) in production. Set `BROWSER_CDP_URL` to an `http(s)://`
+or `ws(s)://` URL.
+
+```ts
+const session = await browser.connect();
+const page = await session.newPage();
+await page.goto("https://example.com", { waitUntil: "networkidle" });
+await page.type("#q", "plinth");
+await page.click("button[type=submit]");
+const { markdown } = await page.markdown();
+const png = await page.screenshot();
+await session.close();
+
+await browser.read("https://example.com"); // open, render, extract, close
+```
+
+### Content and Source
+
+`content.fetch(url)` returns clean Markdown, the title, description and links for
+HTML, Markdown, text and JSON (`content.parse(html)` for HTML you already have).
+`source(name)` is a searchable, read-only collection with ranked full-text search
+(SQLite FTS5 on every adapter):
+
+```ts
+const docs = source("docs");
+await docs.ingest("https://example.com/guide");
+await docs.add({ id: "faq", title: "FAQ", text: "..." });
+await docs.search("refund policy"); // [{ id, title, url, snippet, score, metadata }]
+```
+
+### Choices
+
+```ts
+choices.parse("Next step?\n1. Write tests\n2. Ship it");
+// { question: "Next step?", kind: "list", choices: [{ id: "write-tests", label: "Write tests" }, ...] }
+
+await choices.pick(email.body, ["billing", "bug", "other"], { model: "fast", fallback: "other" });
+// { choice: "billing", confidence: 0.86, reason: "...", ... } - always one of your options
+
+await choices.generate("Names for a hiking app", { model: "fast", count: 3 });
+```
+
+### UI
+
+Standard UI blocks that server code (or an agent) returns as JSON and that render
+the same way everywhere: `ui.toHtml()` on the server, `plinthjs/ui/client` in the
+browser, or any client that reads the JSON. Buttons and forms call server actions.
+
+```ts
+defineServer({
+  routes: {
+    "GET /api/deploy": () =>
+      ui.card({
+        title: "Deploy to production?",
+        body: [ui.text("3 commits since the last release.")],
+        actions: [ui.button({ label: "Deploy", action: "deploy", style: "primary" })],
+      }),
+  },
+  ui: {
+    actions: {
+      deploy: async (payload, { request }) => {
+        await auth.requireUser(request);
+        return ui.text("Deploying.", "success");
+      },
+    },
+  },
+});
+```
+
+```ts
+import { mountUi } from "plinthjs/ui/client";
+mountUi(document.querySelector("#panel")!, await (await fetch("/api/deploy")).json());
+```
+
+Trees are validated (unknown types, `javascript:` URLs and bad action names are
+rejected) and all text is escaped. Actions run at `POST /__plinth/ui/actions/:name`;
+check the user in each action as you would in a route.
+
+### Forge
+
+"Sign in with GitHub, GitLab, Gitea / Forgejo or Bitbucket", linked to Plinth Auth
+users, and API access to the forge as that user.
+
+```ts
+defineServer({
+  forge: {
+    providers: {
+      github: {},                                          // GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET
+      codeberg: { kind: "gitea", baseUrl: "https://codeberg.org" },
+    },
+  },
+});
+```
+
+```html
+<a href="/__plinth/forge/github/start?redirect=/app">Sign in with GitHub</a>
+```
+
+```ts
+const gh = await forge.client(user.id, "github");
+const repos = await gh.json("/user/repos");
+```
+
+The flow uses `state` and PKCE. A signed-in user who starts it links the account to
+themselves; otherwise an account is matched by a verified email only, and a new user
+is created when there is none. Tokens are encrypted with AES-GCM using a key derived
+from `PLINTH_SECRET`, refreshed when the forge issues refresh tokens, and only ever
+sent to that forge's API.
+
 ## Routes
 
 ```ts
@@ -335,6 +517,8 @@ your static assets and SPA.
 | Daemon | yes | yes | Durable Objects | no | no |
 | Realtime | yes | yes | Durable Objects | no | no |
 | Compress | gzip | gzip | edge | edge | gzip |
+| Workspace, Sandbox, Content, Browser, Choices, UI, Forge, virtual Shell | yes | yes | yes | yes | yes |
+| `shell.host()` | yes | yes | no | no | no |
 
 The build checks the app against this table and fails with a clear message when
 something is not supported.

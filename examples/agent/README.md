@@ -19,6 +19,14 @@ the Vite dev server, on Node and on Cloudflare Workers.
 | Live note list and reminder pings per user | Realtime |
 | `GET /api/stats` counters refreshed every 30 s | Daemon |
 | Gzip on Node, edge compression on Cloudflare | Compress |
+| Notes exported to a per-user file tree (`POST /api/workspace/export`) | Workspace |
+| `POST /api/shell` with `{ "command": "grep -rn milk notes" }` | Shell (virtual) |
+| `POST /api/sandbox` runs code over the workspace with a `searchNotes` tool | Sandbox |
+| `POST /api/library`, `GET /api/library/search?q=` | Content / Source |
+| `GET /api/read?url=` renders with a real browser when `BROWSER_CDP_URL` is set | Browser |
+| `POST /api/choices` turns a message into buttons | Choices + UI |
+| `GET /api/panel` and its form / button actions | UI |
+| Sign in with GitHub (`/__plinth/forge/github/start`) | Forge |
 
 ## Run
 

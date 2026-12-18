@@ -214,6 +214,7 @@ describe.skipIf(!existsSync(join(root, "dist", "vite", "index.js")))("serverless
       });
 
     expect(JSON.parse((await http("GET", "/api/ping")).body)).toEqual({ pong: true });
+    expect(JSON.parse((await http("GET", "/api/sandbox")).body)).toMatchObject({ ok: true, value: 42 });
     const created = await http("POST", "/api/items", { name: "lambda" });
     expect(created.statusCode).toBe(201);
     const id = JSON.parse(created.body).id;
@@ -259,6 +260,7 @@ describe.skipIf(!existsSync(join(root, "dist", "vite", "index.js")))("serverless
       CRON_SECRET: "cron-secret",
     });
     try {
+      expect(await (await fetch(`${base}/api/sandbox`)).json()).toMatchObject({ ok: true, value: 42 });
       const created = await fetch(`${base}/api/items`, { method: "POST", body: JSON.stringify({ name: "vercel" }) });
       expect(created.status).toBe(201);
       const { id } = await created.json();

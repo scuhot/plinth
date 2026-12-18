@@ -1,10 +1,12 @@
 // Fixture used by the build tests: every primitive that serverless adapters support.
-import { defineServer, db, sql, kv, blob, queue, workflow, auth } from "plinthjs";
+import { defineServer, db, sql, kv, blob, queue, workflow, auth, sandbox } from "plinthjs";
 
 export default defineServer({
   migrations: [{ name: "001_items", sql: "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, processed INTEGER NOT NULL DEFAULT 0)" }],
   routes: {
     "GET /api/ping": () => ({ pong: true }),
+    // Loads the sandbox engine from the .wasm file shipped next to the bundle.
+    "GET /api/sandbox": async () => sandbox.run("6 * 7"),
     "POST /api/items": async (request) => {
       const { name } = (await request.json()) as { name: string };
       const item = await db.first<{ id: number }>(sql`INSERT INTO items (name) VALUES (${name}) RETURNING id`);

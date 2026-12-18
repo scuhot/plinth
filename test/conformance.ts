@@ -5,7 +5,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { setPlatform, type Platform } from "../src/runtime/platform.js";
 import { resetMigrationState, setAppMigrations } from "../src/primitives/db.js";
-import { db, sql, kv, blob, queue, auth, rateLimit, defineServer, workflow, daemon, type ServerApp } from "../src/index.js";
+import { db, sql, kv, blob, queue, auth, rateLimit, defineServer, workflow, daemon, workspace, shell, source, sandbox, type ServerApp } from "../src/index.js";
 
 export function runConformance(
   label: string,
@@ -153,6 +153,45 @@ export function runConformance(
       await app.runDaemon("d", ctx.platform);
       await app.runDaemon("d", ctx.platform);
       expect(await daemon("d").status()).toMatchObject({ state: 2, ticks: 2 });
+    });
+
+    it("workspace + virtual shell: file tree on this blob store and database", async () => {
+      const ws = workspace(`conf-${Date.now()}`);
+      await ws.write("src/a.ts", "export const a = 1;\n");
+      await ws.write("src/lib/b.ts", "export const b = 2;\n");
+      await ws.write("README.md", "# Title\n");
+      expect((await ws.list()).map((e) => `${e.type}:${e.path}`)).toEqual(["file:README.md", "dir:src"]);
+      expect(await ws.glob("**/*.ts")).toEqual(["src/a.ts", "src/lib/b.ts"]);
+      await ws.move("src/lib", "lib");
+      expect(await ws.read("lib/b.ts")).toBe("export const b = 2;\n");
+      const sh = shell({ workspace: ws });
+      const r = await sh.exec("cd src && grep -n const *.ts | wc -l && cat ../README.md");
+      expect(r).toEqual({ stdout: "1\n# Title\n", stderr: "", exitCode: 0 });
+      await ws.clear();
+      expect(await ws.list("", { recursive: true })).toEqual([]);
+    });
+
+    it("source: full-text search (FTS5) on this database", async () => {
+      const lib = source(`conf-${Date.now()}`);
+      await lib.add({ id: "durable", title: "Durable workflows", text: "Workflows persist every step so they survive restarts.\n\nSleeping for days is cheap." });
+      await lib.add({ id: "queues", title: "Queues", text: "Background jobs with retries and exponential backoff." });
+      const hits = await lib.search("restart steps");
+      expect(hits.map((h) => h.id)).toEqual(["durable"]);
+      expect(hits[0]!.snippet).toContain("**");
+      expect((await lib.search("retri")).map((h) => h.id)).toEqual(["queues"]);
+      await lib.remove("queues");
+      expect(await lib.search("backoff")).toEqual([]);
+      expect(await lib.count()).toBe(1);
+    });
+
+    it("sandbox: isolated code with host tools", async () => {
+      const r = await sandbox.run("export default (await tools.count()) + input.n", {
+        module: true,
+        input: { n: 1 },
+        tools: { count: async () => Number((await db.first<{ n: number }>("SELECT COUNT(*) AS n FROM notes"))!.n) },
+      });
+      expect(r.ok).toBe(true);
+      expect(typeof r.value).toBe("number");
     });
 
     it("router: the same app answers identically", async () => {

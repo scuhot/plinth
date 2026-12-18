@@ -12,6 +12,9 @@ import { WORKFLOW_QUEUE, runWorkflowInstance, type WorkflowHandler } from "../pr
 import { runDaemonTick, type DaemonDefinition } from "../primitives/daemon.js";
 import { matchRealtimePath, type RealtimeConfig } from "../primitives/realtime.js";
 import { compressResponse, type CompressConfig } from "../primitives/compress.js";
+import { handleUiAction, UiValidationError, type UiConfig } from "../primitives/ui.js";
+import { handleForgeRoute, setForgeConfig, ForgeError, type ForgeConfig } from "../primitives/forge.js";
+import { setHostShellConfig, type HostShellConfig } from "../primitives/shell.js";
 
 export class HttpError extends Error {
   constructor(
@@ -57,6 +60,12 @@ export interface ServerDefinition {
   realtime?: RealtimeConfig;
   /** Gzip responses (default on; skipped where the platform compresses at the edge). Set false to disable. */
   compress?: boolean | CompressConfig;
+  /** Server actions called by UI buttons and forms (POST /__plinth/ui/actions/:name). */
+  ui?: UiConfig;
+  /** Git forge sign-in and API access (GitHub, GitLab, Gitea/Forgejo, Bitbucket). */
+  forge?: ForgeConfig;
+  /** Enables shell.host(): real processes on Node and Bun, limited to these commands. */
+  shell?: HostShellConfig;
 }
 
 interface CompiledRoute {
@@ -131,6 +140,13 @@ function errorResponse(err: unknown): Response {
     log.error("ai gateway error", { error: err.message, attempts: err.attempts });
     return Response.json({ error: "ai_unavailable" }, { status: 502 });
   }
+  if (err instanceof UiValidationError) {
+    log.error("invalid ui returned by an action", { error: err.message });
+    return Response.json({ error: "invalid_ui", message: err.message }, { status: 500 });
+  }
+  if (err instanceof ForgeError) {
+    return Response.json({ error: "forge_error", message: err.message }, { status: err.status });
+  }
   if (err instanceof EnvError) {
     log.error("configuration error", { error: err.message });
     return Response.json({ error: "server_misconfigured" }, { status: 500 });
@@ -201,6 +217,8 @@ export function defineServer(definition: ServerDefinition): ServerApp {
     currentEnv = platform.env;
     setAppMigrations(definition.migrations ?? []);
     setAiConfig(definition.ai);
+    setForgeConfig(definition.forge);
+    setHostShellConfig(definition.shell);
     if (!envValidated && definition.env) {
       definition.env.$validate();
       envValidated = true;
@@ -225,6 +243,16 @@ async function handle(request: Request, platform: Platform): Promise<Response | 
       ensureActive(platform);
       if (mcpHandler && (url.pathname === mcpPath || url.pathname === mcpPath + "/")) {
         return await mcpHandler(request);
+      }
+      if (definition.ui && url.pathname.startsWith((definition.ui.path ?? "/__plinth/ui").replace(/\/$/, "") + "/")) {
+        await ensureMigrated();
+        const r = await handleUiAction(definition.ui, request);
+        if (r) return r;
+      }
+      if (definition.forge && url.pathname.startsWith((definition.forge.path ?? "/__plinth/forge").replace(/\/$/, "") + "/")) {
+        await ensureMigrated();
+        const r = await handleForgeRoute(request);
+        if (r) return r;
       }
       let pathMatched = false;
       for (const route of routes) {

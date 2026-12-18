@@ -1,5 +1,6 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, relative } from "node:path";
+import { createRequire } from "node:module";
 import type { Plugin, ResolvedConfig, ViteDevServer, InlineConfig } from "vite";
 import type { ServerApp } from "../runtime/app.js";
 import { createNodePlatform, startBackground, type NodePlatform } from "../adapters/node/platform.js";
@@ -169,6 +170,23 @@ interface BuildTarget {
 
 const rel = (from: string, to: string) => relative(from, to).split("\\").join("/");
 
+export const SANDBOX_WASM_FILE = "plinth-quickjs.wasm";
+const SANDBOX_WASM_ID = "plinth:quickjs-wasm";
+
+/** Bundled servers load the sandbox engine from a .wasm file shipped beside them. */
+const nodeWasmPrelude = `import { setSandboxWasm } from "plinthjs";
+import { readFile as __plinthReadFile } from "node:fs/promises";
+setSandboxWasm(() => __plinthReadFile(new URL("./${SANDBOX_WASM_FILE}", import.meta.url)));
+`;
+const workerWasmPrelude = `import { setSandboxWasm } from "plinthjs";
+import __plinthQuickjsWasm from "${SANDBOX_WASM_ID}";
+setSandboxWasm(async () => __plinthQuickjsWasm);
+`;
+
+function sandboxWasmPath(): string {
+  return createRequire(import.meta.url).resolve("@jitl/quickjs-wasmfile-release-sync/wasm");
+}
+
 function buildTarget(adapter: AdapterName, root: string, distRoot: string, clientDir: string, entryPath: string): BuildTarget {
   const importApp = `import app from ${JSON.stringify(entryPath)};`;
   switch (adapter) {
@@ -178,7 +196,7 @@ function buildTarget(adapter: AdapterName, root: string, distRoot: string, clien
         outDir,
         fileName: "index.js",
         webworker: true,
-        entryCode: `${importApp}
+        entryCode: `${workerWasmPrelude}${importApp}
 import { createWorker } from "plinthjs/adapters/cloudflare";
 const worker = createWorker(app);
 export default worker.handlers;
@@ -197,7 +215,7 @@ export const PlinthDaemon = worker.PlinthDaemon;`,
         outDir: fnDir,
         fileName: "index.mjs",
         webworker: false,
-        entryCode: `${importApp}
+        entryCode: `${nodeWasmPrelude}${importApp}
 import { createVercelHandler } from "plinthjs/adapters/vercel";
 export default createVercelHandler(app, { indexHtml: ${JSON.stringify(indexHtml)} });`,
         finish: (features) => writeVercelOutput(output, fnDir, clientDir, features.crons),
@@ -210,7 +228,7 @@ export default createVercelHandler(app, { indexHtml: ${JSON.stringify(indexHtml)
         outDir,
         fileName: "index.mjs",
         webworker: false,
-        entryCode: `${importApp}
+        entryCode: `${nodeWasmPrelude}${importApp}
 import { createLambdaHandler } from "plinthjs/adapters/aws";
 import { fileURLToPath } from "node:url";
 export const handler = createLambdaHandler(app, { clientDir: fileURLToPath(new URL("./client/", import.meta.url)) });`,
@@ -225,7 +243,7 @@ export const handler = createLambdaHandler(app, { clientDir: fileURLToPath(new U
         outDir,
         fileName: "index.mjs",
         webworker: false,
-        entryCode: `${importApp}
+        entryCode: `${nodeWasmPrelude}${importApp}
 import { serve } from "plinthjs/adapters/node";
 import { fileURLToPath } from "node:url";
 serve({ app, clientDir: fileURLToPath(new URL(${JSON.stringify(rel(outDir, clientDir) + "/")}, import.meta.url)) });`,
@@ -260,12 +278,18 @@ async function bundleServer(root: string, config: ResolvedConfig, target: BuildT
       minify: false,
       sourcemap: true,
       rollupOptions: {
-        output: { entryFileNames: target.fileName, format: "es", inlineDynamicImports: true },
-        external: ww ? [/^cloudflare:/] : [/^node:/, "bufferutil", "utf-8-validate"],
+        output: {
+          entryFileNames: target.fileName,
+          format: "es",
+          inlineDynamicImports: true,
+          paths: { [SANDBOX_WASM_ID]: `./${SANDBOX_WASM_FILE}` },
+        },
+        external: ww ? [/^cloudflare:/, SANDBOX_WASM_ID, /^node:/] : [/^node:/, "bufferutil", "utf-8-validate"],
       },
     },
   };
   await build(inline);
+  copyFileSync(sandboxWasmPath(), join(target.outDir, SANDBOX_WASM_FILE));
 }
 
 /** Loads the server entry in a throwaway Vite SSR runtime to read what it uses. */
@@ -285,6 +309,7 @@ async function readAppFeatures(root: string, entryPath: string): Promise<AppFeat
       crons: [...new Set(app.schedules.map((s) => s.def.cron.trim()))],
       realtime: app.realtime !== null,
       daemons: app.daemons.map((d) => d.name),
+      hostShell: !!app.definition.shell,
     };
   } finally {
     await server.close();

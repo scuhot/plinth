@@ -191,6 +191,19 @@ export const auth = {
     await db.run("UPDATE _plinth_users SET data = ? WHERE id = ?", [JSON.stringify(data), id]);
   },
 
+  /** Starts a session for an existing user (e.g. after an external sign-in such as Forge). */
+  async createSession(userId: string): Promise<Session> {
+    const row = await db.first("SELECT * FROM _plinth_users WHERE id = ?", [userId]);
+    if (!row) throw new AuthError("invalid_input", "Unknown user");
+    const s = await createSession(userId);
+    return { ...s, user: rowToUser(row) };
+  },
+
+  async getUserById(id: string): Promise<User | null> {
+    const row = await db.first("SELECT * FROM _plinth_users WHERE id = ?", [id]);
+    return row ? rowToUser(row) : null;
+  },
+
   /** Set-Cookie header value for a session (or a clearing cookie when session is null). */
   cookie(session: Pick<Session, "token" | "expiresAt"> | null, options: { secure?: boolean } = {}): string {
     const secure = options.secure === false ? "" : "; Secure";
@@ -199,3 +212,24 @@ export const auth = {
     return `${SESSION_COOKIE}=${encodeURIComponent(session.token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`;
   },
 };
+
+/**
+ * Finds the user with this email or creates one without a password (it can only
+ * sign in through the external provider until a password is set). Internal: used
+ * by Forge sign-in.
+ */
+export async function findOrCreateExternalUser(email: string, data: Record<string, unknown>): Promise<{ user: User; created: boolean }> {
+  const e = normalizeEmail(email);
+  const row = await db.first("SELECT * FROM _plinth_users WHERE email = ?", [e]);
+  if (row) return { user: rowToUser(row), created: false };
+  const user: User = { id: crypto.randomUUID(), email: e, data, createdAt: new Date().toISOString() };
+  // "!" never verifies, so password sign-in is impossible for this account.
+  await db.run("INSERT INTO _plinth_users (id, email, password_hash, data, created_at) VALUES (?, ?, ?, ?, ?)", [
+    user.id,
+    e,
+    "!",
+    JSON.stringify(data),
+    user.createdAt,
+  ]);
+  return { user, created: true };
+}

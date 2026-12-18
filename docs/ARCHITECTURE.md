@@ -106,6 +106,22 @@ connections to the room's object with the identity attached. Daemon objects are
 started on the first request each isolate handles and then keep themselves alive
 with alarms; removing a daemon from the app ends its loop.
 
+### Agent primitives (0.4)
+
+All 0.4 primitives are built on the existing drivers or on `fetch`, so they need no
+adapter code: Workspace on Blob + Database, Source on SQLite FTS5 (node:sqlite, D1
+and libSQL all ship it), Browser on a CDP WebSocket, Choices on the AI gateway, Forge
+on Auth + KV + fetch. Two pieces touch the build:
+
+- **Sandbox** loads QuickJS from a `.wasm` file. The Vite plugin copies it next to
+  every server bundle and adds a prelude that hands it to `setSandboxWasm`: a file
+  read on Node, Bun, Vercel and Lambda, a compiled module import on Cloudflare. Each
+  run gets its own engine instance; the memory limit is enforced on the instance's
+  linear memory because QuickJS cannot measure allocations under Emscripten.
+- **Shell** runs its virtual commands in-process against a Workspace. `shell.host()`
+  is the only primitive that starts processes; enabling it is visible to the build
+  (`defineServer({ shell })`), so the capability check can reject serverless targets.
+
 ## Conformance
 
 `test/conformance.ts` is the contract. It runs against the Node drivers (in memory
